@@ -1,0 +1,24 @@
+{
+  "name": "xterm",
+  "version": "1.0.0",
+  "description": "xterm terminal manager",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron39 .",
+    "dev": "electron39 .",
+    "debug": "electron39 . --dev"
+  },
+  "keywords": [
+    "electron",
+    "ssh",
+    "terminal",
+    "manager"
+  ],
+  "author": "",
+  "license": "MIT",
+  "dependencies": {
+    "node-pty": "^1.1.0",
+    "xterm": "^5.3.0",
+    "xterm-addon-fit": "^0.8.0"
+  }
+}
