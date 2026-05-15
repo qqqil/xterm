@@ -910,6 +910,16 @@
         }, 80);
       });
 
+      terminal.onScroll(() => {
+        clearTimeout(tab.scrollSyncTimer);
+        tab.scrollSyncTimer = setTimeout(() => {
+          const core = (terminal as any)._core;
+          if (core && core.viewport) {
+            core.viewport.syncScrollArea(true);
+          }
+        }, 100);
+      });
+
       terminal.attachCustomKeyEventHandler((arg) => {
         if (arg.type === 'keydown' && arg.key === 'F1') {
           arg.preventDefault();
@@ -964,6 +974,11 @@
     function fitTerminal(tab = getActiveTab()) {
       if (!tab || !tab.fitAddon || !tab.terminal) return;
       tab.fitAddon.fit();
+
+      const core = (tab.terminal as any)._core;
+      if (core && core.viewport) {
+        core.viewport.syncScrollArea(true);
+      }
 
       if (tab.isRunning && tab.terminal.cols && tab.terminal.rows) {
         window.electronAPI.resizeTerminal(tab.id, tab.terminal.cols, tab.terminal.rows);
@@ -1034,6 +1049,7 @@
         terminal: null,
         fitAddon: null,
         selectionCopyTimer: null,
+        scrollSyncTimer: null,
         isRunning: false
       };
 
@@ -1097,6 +1113,7 @@
 
       await window.electronAPI.closeTerminal(id);
       clearTimeout(tab.selectionCopyTimer);
+      clearTimeout(tab.scrollSyncTimer);
       tab.terminal.dispose();
       tab.paneElement.remove();
       terminals.delete(id);
