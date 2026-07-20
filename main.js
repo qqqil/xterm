@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, screen, clipboard } = require('electron');
+const { app, BrowserWindow, ipcMain, clipboard, dialog, Menu } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
@@ -6,9 +6,9 @@ const { execFile } = require('child_process');
 const pty = require('node-pty');
 
 let mainWindow;
-let screenshotOverlayWindow = null;
 const terminalProcesses = new Map();
 let nextTerminalId = 1;
+let forceCloseWindow = false;
 
 // 连接配置文件路径
 const CONFIG_PATH = path.join(app.getPath('userData'), 'connections.json');
@@ -32,13 +32,34 @@ function createWindow() {
     mainWindow.webContents.openDevTools();
   }
 
+  // 有运行中的终端时，关闭前先向渲染进程请求确认
+  mainWindow.on('close', (event) => {
+    const canAsk = mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed();
+    if (!forceCloseWindow && terminalProcesses.size > 0 && canAsk) {
+      event.preventDefault();
+      sendToRenderer('window:confirm-close', { count: terminalProcesses.size });
+    }
+  });
+
   mainWindow.on('closed', () => {
     closeAllTerminals();
     mainWindow = null;
   });
 }
 
-app.whenReady().then(createWindow);
+// 渲染进程对关闭确认的回应
+ipcMain.on('window:close-response', (event, confirmed) => {
+  if (confirmed && mainWindow && !mainWindow.isDestroyed()) {
+    forceCloseWindow = true;
+    mainWindow.close();
+  }
+});
+
+app.whenReady().then(() => {
+  // 移除默认菜单栏及其内置快捷键（如 Ctrl+W 关窗口），快捷键由渲染进程统一管理
+  Menu.setApplicationMenu(null);
+  createWindow();
+});
 
 app.on('window-all-closed', () => {
   closeAllTerminals();
@@ -86,228 +107,19 @@ function makeScreenshotPath() {
   return path.join(dir, `screenshot-${timestamp}.png`);
 }
 
-function getScreenshotOverlayHtml() {
-  return `
-<!DOCTYPE html>
-<html>
-<head>
-  <meta charset="UTF-8">
-  <style>
-    html, body {
-      width: 100%;
-      height: 100%;
-      margin: 0;
-      overflow: hidden;
-      cursor: crosshair;
-      user-select: none;
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-      background: rgba(0, 0, 0, 0.28);
-    }
-    #selection {
-      position: absolute;
-      display: none;
-      border: 1px solid #0a84ff;
-      background: rgba(10, 132, 255, 0.16);
-      box-shadow: 0 0 0 9999px rgba(0, 0, 0, 0.42);
-      border-radius: 6px;
-      pointer-events: none;
-    }
-    #actions {
-      position: absolute;
-      left: 18px;
-      top: 56px;
-      display: flex;
-      gap: 8px;
-      padding: 8px;
-      border: 1px solid rgba(255, 255, 255, 0.16);
-      border-radius: 12px;
-      background: rgba(44, 44, 46, 0.94);
-      box-shadow: 0 16px 40px rgba(0, 0, 0, 0.36);
-    }
-    button {
-      border: 0;
-      border-radius: 8px;
-      padding: 7px 14px;
-      background: rgba(255, 255, 255, 0.12);
-      color: #f5f5f7;
-      font-size: 13px;
-      font-weight: 600;
-      cursor: pointer;
-    }
-    button.primary {
-      background: #0a84ff;
-      color: #fff;
-    }
-    #hint {
-      position: fixed;
-      top: 16px;
-      left: 50%;
-      transform: translateX(-50%);
-      padding: 8px 12px;
-      border-radius: 999px;
-      background: rgba(44, 44, 46, 0.92);
-      color: #f5f5f7;
-      font-size: 13px;
-      pointer-events: none;
-    }
-  </style>
-</head>
-<body>
-  <div id="hint">拖拽选择截图区域，按 Esc 取消</div>
-  <div id="selection"></div>
-  <div id="actions">
-    <button id="cancel">取消</button>
-    <button class="primary" id="confirm">确定</button>
-  </div>
-  <script>
-    const { ipcRenderer } = require('electron');
-    const selection = document.getElementById('selection');
-    let start = null;
-    let rect = null;
-    let selecting = false;
-
-    function setRect(nextRect) {
-      rect = nextRect;
-      selection.style.display = 'block';
-      selection.style.left = nextRect.x + 'px';
-      selection.style.top = nextRect.y + 'px';
-      selection.style.width = nextRect.width + 'px';
-      selection.style.height = nextRect.height + 'px';
-      positionActions(nextRect);
-    }
-
-    function positionActions(nextRect) {
-      const actions = document.getElementById('actions');
-      const margin = 10;
-      const width = actions.offsetWidth || 150;
-      const height = actions.offsetHeight || 42;
-      let left = nextRect.x;
-      let top = nextRect.y + nextRect.height + margin;
-
-      if (top + height > window.innerHeight - margin) {
-        top = nextRect.y - height - margin;
-      }
-
-      left = Math.max(margin, Math.min(left, window.innerWidth - width - margin));
-      top = Math.max(margin, Math.min(top, window.innerHeight - height - margin));
-
-      actions.style.left = left + 'px';
-      actions.style.top = top + 'px';
-    }
-
-    document.addEventListener('mousedown', (event) => {
-      if (event.target.closest('#actions')) return;
-      selecting = true;
-      start = { x: event.clientX, y: event.clientY };
-      setRect({ x: event.clientX, y: event.clientY, width: 1, height: 1 });
-    });
-
-    document.addEventListener('mousemove', (event) => {
-      if (!selecting || !start) return;
-      setRect({
-        x: Math.min(start.x, event.clientX),
-        y: Math.min(start.y, event.clientY),
-        width: Math.abs(event.clientX - start.x),
-        height: Math.abs(event.clientY - start.y)
-      });
-    });
-
-    document.addEventListener('mouseup', () => {
-      selecting = false;
-    });
-
-    document.getElementById('cancel').addEventListener('click', () => {
-      ipcRenderer.send('screenshot-region-cancel');
-    });
-
-    document.getElementById('confirm').addEventListener('click', () => {
-      if (!rect || rect.width < 8 || rect.height < 8) return;
-      ipcRenderer.send('screenshot-region-selected', rect);
-    });
-
-    document.addEventListener('keydown', (event) => {
-      if (event.key === 'Escape') {
-        ipcRenderer.send('screenshot-region-cancel');
-      }
-    });
-  </script>
-</body>
-</html>`;
-}
-
-function closeScreenshotOverlay() {
-  if (screenshotOverlayWindow && !screenshotOverlayWindow.isDestroyed()) {
-    screenshotOverlayWindow.close();
-  }
-  screenshotOverlayWindow = null;
-}
-
-function selectScreenRegion() {
-  return new Promise((resolve) => {
-    closeScreenshotOverlay();
-
-    const display = screen.getPrimaryDisplay();
-    screenshotOverlayWindow = new BrowserWindow({
-      x: display.bounds.x,
-      y: display.bounds.y,
-      width: display.bounds.width,
-      height: display.bounds.height,
-      frame: false,
-      transparent: true,
-      resizable: false,
-      movable: false,
-      fullscreenable: false,
-      skipTaskbar: true,
-      alwaysOnTop: true,
-      webPreferences: {
-        nodeIntegration: true,
-        contextIsolation: false
-      }
-    });
-
-    screenshotOverlayWindow.setAlwaysOnTop(true, 'screen-saver');
-    screenshotOverlayWindow.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(getScreenshotOverlayHtml())}`);
-
-    const cleanup = () => {
-      ipcMain.removeListener('screenshot-region-selected', onSelected);
-      ipcMain.removeListener('screenshot-region-cancel', onCancel);
-      closeScreenshotOverlay();
-    };
-
-    const onSelected = (event, rect) => {
-      cleanup();
-      resolve({ rect, display });
-    };
-
-    const onCancel = () => {
-      cleanup();
-      resolve(null);
-    };
-
-    screenshotOverlayWindow.on('closed', () => {
-      screenshotOverlayWindow = null;
-    });
-
-    ipcMain.once('screenshot-region-selected', onSelected);
-    ipcMain.once('screenshot-region-cancel', onCancel);
-  });
-}
-
-async function capturePrimaryScreen(rect = null) {
-  throw new Error('当前环境使用系统截图工具，不支持 Electron 屏幕捕获');
-}
-
-function saveScreenshotImage(image) {
-  const filePath = makeScreenshotPath();
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  fs.writeFileSync(filePath, image.toPNG());
-  return filePath;
-}
-
 function runSpectacle(args, filePath) {
   return new Promise((resolve) => {
     execFile('spectacle', args, (error, stdout, stderr) => {
       if (error) {
+        if (error.code === 'ENOENT') {
+          resolve({
+            success: false,
+            cancelled: false,
+            error: '未检测到 spectacle 截图工具，请安装后重试'
+          });
+          return;
+        }
+
         resolve({
           success: false,
           cancelled: !fs.existsSync(filePath),
@@ -384,6 +196,24 @@ ipcMain.handle('connections:delete', (event, connectionId) => {
   }
 });
 
+// 选择密钥文件（原生文件对话框）
+ipcMain.handle('dialog:select-key-file', async () => {
+  try {
+    const result = await dialog.showOpenDialog(mainWindow, {
+      title: '选择密钥文件',
+      defaultPath: path.join(os.homedir(), '.ssh'),
+      properties: ['openFile', 'showHiddenFiles']
+    });
+    if (result.canceled || result.filePaths.length === 0) {
+      return { success: false };
+    }
+    return { success: true, path: result.filePaths[0] };
+  } catch (error) {
+    console.error('选择密钥文件失败:', error);
+    return { success: false, error: error.message };
+  }
+});
+
 ipcMain.handle('screenshot:capture', async (event, rect = null) => {
   try {
     if (!mainWindow || mainWindow.isDestroyed()) {
@@ -453,8 +283,6 @@ ipcMain.handle('terminal:launch', (event, options = {}) => {
       // SSH 连接 - 使用 ssh 命令
       shell = 'ssh';
       args = [
-        '-o', 'StrictHostKeyChecking=no',
-        '-o', 'UserKnownHostsFile=/dev/null',
         '-t'  // 强制分配 tty
       ];
 

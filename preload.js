@@ -6,6 +6,9 @@ contextBridge.exposeInMainWorld('electronAPI', {
   saveConnections: (connections) => ipcRenderer.invoke('connections:save', connections),
   deleteConnection: (connectionId) => ipcRenderer.invoke('connections:delete', connectionId),
 
+  // 文件对话框
+  selectKeyFile: () => ipcRenderer.invoke('dialog:select-key-file'),
+
   // 截图
   captureScreenshot: (rect) => ipcRenderer.invoke('screenshot:capture', rect),
   captureScreenRegion: () => ipcRenderer.invoke('screenshot:capture-screen-region'),
@@ -27,6 +30,12 @@ contextBridge.exposeInMainWorld('electronAPI', {
   onTerminalExit: (callback) => {
     ipcRenderer.on('terminal:exit', (event, payload) => callback(payload));
   },
+
+  // 窗口关闭确认
+  onConfirmClose: (callback) => {
+    ipcRenderer.on('window:confirm-close', (event, payload) => callback(payload));
+  },
+  respondClose: (confirmed) => ipcRenderer.send('window:close-response', confirmed),
 
   // 剪贴板操作
   copyToClipboard: (text) => ipcRenderer.invoke('clipboard:write-text', text),
