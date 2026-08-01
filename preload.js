@@ -15,6 +15,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   captureFullscreen: () => ipcRenderer.invoke('screenshot:capture-fullscreen'),
   
   // 终端操作
+  getLocalTerminalInfo: () => ipcRenderer.invoke('terminal:local-info'),
   launchTerminal: (options) => ipcRenderer.invoke('terminal:launch', options),
   writeToTerminal: (terminalId, data) => ipcRenderer.send('terminal:write', terminalId, data),
   resizeTerminal: (terminalId, cols, rows) => ipcRenderer.invoke('terminal:resize', terminalId, cols, rows),
@@ -29,6 +30,9 @@ contextBridge.exposeInMainWorld('electronAPI', {
   },
   onTerminalExit: (callback) => {
     ipcRenderer.on('terminal:exit', (event, payload) => callback(payload));
+  },
+  onTerminalCwd: (callback) => {
+    ipcRenderer.on('terminal:cwd', (event, payload) => callback(payload));
   },
 
   // 窗口关闭确认

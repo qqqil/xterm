@@ -467,6 +467,21 @@ body {
   flex: 1;
 }
 
+.terminal-tab-title-input {
+  flex: 1;
+  min-width: 0;
+  height: 20px;
+  padding: 0 6px;
+  background: rgba(0, 0, 0, 0.35);
+  border: 1px solid var(--accent);
+  border-radius: 5px;
+  color: var(--text);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  outline: none;
+}
+
 .terminal-tab-close {
   width: 20px;
   height: 20px;

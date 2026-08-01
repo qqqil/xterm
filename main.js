@@ -7,6 +7,7 @@ const pty = require('node-pty');
 
 let mainWindow;
 const terminalProcesses = new Map();
+const terminalCwdWatchers = new Map();
 let nextTerminalId = 1;
 let forceCloseWindow = false;
 
@@ -80,6 +81,10 @@ function closeAllTerminals() {
     terminalProcess.kill();
   }
   terminalProcesses.clear();
+  for (const watcher of terminalCwdWatchers.values()) {
+    clearInterval(watcher.interval);
+  }
+  terminalCwdWatchers.clear();
 }
 
 function sendToRenderer(channel, payload) {
@@ -87,6 +92,62 @@ function sendToRenderer(channel, payload) {
     return;
   }
   mainWindow.webContents.send(channel, payload);
+}
+
+function closeTerminalProcess(terminalId) {
+  const terminalProcess = terminalProcesses.get(terminalId);
+  if (terminalProcess) {
+    terminalProcess.removeAllListeners();
+    terminalProcess.kill();
+    terminalProcesses.delete(terminalId);
+  }
+
+  stopTerminalCwdWatcher(terminalId);
+}
+
+function getProcessCwd(pid) {
+  if (!pid || os.platform() !== 'linux') {
+    return null;
+  }
+
+  try {
+    return fs.realpathSync(`/proc/${pid}/cwd`);
+  } catch {
+    return null;
+  }
+}
+
+function stopTerminalCwdWatcher(terminalId) {
+  const watcher = terminalCwdWatchers.get(terminalId);
+  if (!watcher) return;
+
+  clearInterval(watcher.interval);
+  terminalCwdWatchers.delete(terminalId);
+}
+
+function startTerminalCwdWatcher(terminalId, terminalProcess) {
+  if (os.platform() !== 'linux') {
+    return;
+  }
+
+  stopTerminalCwdWatcher(terminalId);
+
+  const watcher = {
+    cwd: null,
+    interval: null
+  };
+
+  function emitCwdIfChanged() {
+    const cwd = getProcessCwd(terminalProcess.pid);
+    if (!cwd || cwd === watcher.cwd) return;
+
+    watcher.cwd = cwd;
+    sendToRenderer('terminal:cwd', { id: terminalId, cwd });
+  }
+
+  emitCwdIfChanged();
+  watcher.interval = setInterval(emitCwdIfChanged, 800);
+  terminalCwdWatchers.set(terminalId, watcher);
 }
 
 function makeScreenshotPath() {
@@ -266,14 +327,19 @@ ipcMain.handle('clipboard:read-text', () => {
   return clipboard.readText();
 });
 
+ipcMain.handle('terminal:local-info', () => {
+  return {
+    cwd: os.homedir()
+  };
+});
+
 // 启动本地终端
 ipcMain.handle('terminal:launch', (event, options = {}) => {
   return new Promise((resolve) => {
     const terminalId = options.id || String(nextTerminalId++);
 
     if (terminalProcesses.has(terminalId)) {
-      terminalProcesses.get(terminalId).kill();
-      terminalProcesses.delete(terminalId);
+      closeTerminalProcess(terminalId);
     }
 
     let shell;
@@ -313,6 +379,9 @@ ipcMain.handle('terminal:launch', (event, options = {}) => {
       });
 
       terminalProcesses.set(terminalId, terminalProcess);
+      if (options.type !== 'ssh') {
+        startTerminalCwdWatcher(terminalId, terminalProcess);
+      }
 
       // 接收终端输出
       terminalProcess.on('data', (data) => {
@@ -322,11 +391,13 @@ ipcMain.handle('terminal:launch', (event, options = {}) => {
       terminalProcess.on('exit', (code) => {
         sendToRenderer('terminal:exit', { id: terminalId, code });
         terminalProcesses.delete(terminalId);
+        stopTerminalCwdWatcher(terminalId);
       });
 
       terminalProcess.on('error', (error) => {
         sendToRenderer('terminal:error', { id: terminalId, error: error.message });
         terminalProcesses.delete(terminalId);
+        stopTerminalCwdWatcher(terminalId);
         resolve({ success: false, id: terminalId, error: error.message });
       });
 
@@ -334,6 +405,7 @@ ipcMain.handle('terminal:launch', (event, options = {}) => {
     } catch (error) {
       console.error('启动终端失败:', error);
       terminalProcesses.delete(terminalId);
+      stopTerminalCwdWatcher(terminalId);
       resolve({ success: false, id: terminalId, error: error.message });
     }
   });
@@ -368,11 +440,6 @@ ipcMain.handle('terminal:resize', (event, terminalId, cols, rows) => {
 
 // 关闭终端
 ipcMain.handle('terminal:close', (event, terminalId) => {
-  const terminalProcess = terminalProcesses.get(terminalId);
-  if (terminalProcess) {
-    terminalProcess.removeAllListeners();
-    terminalProcess.kill();
-    terminalProcesses.delete(terminalId);
-  }
+  closeTerminalProcess(terminalId);
   return { success: true };
 });

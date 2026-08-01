@@ -1,8 +1,8 @@
 [Desktop Entry]
 Name=xterm
 Comment=xterm terminal manager
-Exec=/usr/bin/electron39 /home/andy/work/tools/xterm
-Icon=/home/andy/work/tools/xterm/assets/icon.png
+Exec=/usr/bin/electron39 /home/andy/work/github/xterm/electron-app
+Icon=/home/andy/work/github/xterm/electron-app/assets/icon.png
 Terminal=false
 Type=Application
 Categories=System;TerminalEmulator;

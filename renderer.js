@@ -26,12 +26,15 @@ let connections = [];
 let editingConnectionId = null;
 let activeTerminalId = null;
 let nextClientTerminalId = 1;
+let renamingTabId = null;
+let isRebuildingTabs = false;
 const terminals = new Map();
 
 let terminalFontSize = FONT_DEFAULT;
 let screenshotStart = null;
 let screenshotRect = null;
 let isSelectingScreenshot = false;
+let isCapturingScreenRegion = false;
 let lastCopiedSelection = '';
 let contextMenuTab = null;
 
@@ -135,6 +138,85 @@ function makeTerminalId() {
 
 function getActiveTab() {
   return activeTerminalId ? terminals.get(activeTerminalId) : null;
+}
+
+function getTerminalViewport(tab) {
+  return tab?.terminal?.element?.querySelector('.xterm-viewport') || null;
+}
+
+function isTerminalAtBottom(tab, threshold = 4) {
+  const viewport = getTerminalViewport(tab);
+  if (!viewport) return true;
+  return viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight <= threshold;
+}
+
+function syncTerminalScroll(tab = getActiveTab(), { keepBottom = false } = {}) {
+  if (!tab || !tab.terminal) return;
+
+  const viewport = tab.terminal._core?.viewport;
+  if (viewport && typeof viewport.syncScrollArea === 'function') {
+    viewport.syncScrollArea(true);
+  }
+
+  if (keepBottom) {
+    tab.terminal.scrollToBottom();
+  }
+}
+
+function getPathName(filePath) {
+  const rawValue = String(filePath || '').trim();
+  if (!rawValue) return '';
+  if (/^[\\/]+$/.test(rawValue)) return rawValue[0];
+
+  const value = rawValue.replace(/[\\/]+$/, '');
+  return value.split(/[\\/]/).filter(Boolean).pop() || value;
+}
+
+function getTabTitleInfo(connection) {
+  if (connection.type === 'local') {
+    const cwd = connection.cwd || '';
+    const baseTitle = getPathName(cwd) || 'terminal';
+    return { baseTitle, detail: cwd || baseTitle };
+  }
+
+  const baseTitle = connection.name || connection.host || 'SSH';
+  const detail = `${connection.user}@${connection.host}:${connection.port || 22}`;
+  return { baseTitle, detail };
+}
+
+function makeTabTitle(baseTitle) {
+  const sameTitleCount = Array.from(terminals.values())
+    .filter(tab => !tab.customTitle && tab.baseTitle === baseTitle)
+    .length;
+
+  return sameTitleCount === 0 ? baseTitle : `${baseTitle} ${sameTitleCount + 1}`;
+}
+
+function refreshLocalTabTitles() {
+  const counts = new Map();
+
+  for (const tab of terminals.values()) {
+    if (tab.connection.type !== 'local') continue;
+
+    const titleInfo = getTabTitleInfo(tab.connection);
+    tab.baseTitle = titleInfo.baseTitle;
+    tab.titleDetail = titleInfo.detail;
+
+    if (tab.customTitle) continue;
+
+    const index = counts.get(titleInfo.baseTitle) || 0;
+    counts.set(titleInfo.baseTitle, index + 1);
+    tab.title = index === 0 ? titleInfo.baseTitle : `${titleInfo.baseTitle} ${index + 1}`;
+  }
+}
+
+function updateLocalTerminalCwd(id, cwd) {
+  const tab = terminals.get(id);
+  if (!tab || tab.connection.type !== 'local') return;
+
+  tab.connection = { ...tab.connection, cwd };
+  refreshLocalTabTitles();
+  renderTabs();
 }
 
 /* --------------------------------------------------------------------------
@@ -310,17 +392,17 @@ function createTerminalInstance(tab) {
 
   tab.terminal = terminal;
   tab.fitAddon = fitAddon;
-  requestAnimationFrame(() => fitTerminal(tab));
+  requestAnimationFrame(() => {
+    fitTerminal(tab);
+    syncTerminalScroll(tab, { keepBottom: true });
+  });
 }
 
 function fitTerminal(tab = getActiveTab()) {
   if (!tab || !tab.fitAddon || !tab.terminal) return;
+  const wasAtBottom = isTerminalAtBottom(tab);
   tab.fitAddon.fit();
-
-  const core = tab.terminal._core;
-  if (core && core.viewport) {
-    core.viewport.syncScrollArea(true);
-  }
+  syncTerminalScroll(tab, { keepBottom: wasAtBottom });
 
   if (tab.isRunning && tab.terminal.cols && tab.terminal.rows) {
     window.electronAPI.resizeTerminal(tab.id, tab.terminal.cols, tab.terminal.rows);
@@ -357,6 +439,7 @@ function updateTerminalChrome() {
 }
 
 function renderTabs() {
+  isRebuildingTabs = true;
   terminalTabList.innerHTML = '';
 
   for (const tab of terminals.values()) {
@@ -367,6 +450,7 @@ function renderTabs() {
     tabElement.classList.toggle('error', tab.status === 'error');
     tabElement.classList.toggle('exited', tab.status === 'exited');
     tabElement.dataset.id = tab.id;
+    tabElement.title = tab.titleDetail || tab.title;
     tabElement.innerHTML = `
       <span class="terminal-tab-status ${tab.status}"></span>
       <span class="terminal-tab-title">${escapeHtml(tab.title)}</span>
@@ -374,6 +458,10 @@ function renderTabs() {
     `;
 
     tabElement.addEventListener('click', () => activateTerminal(tab.id));
+    tabElement.addEventListener('dblclick', (event) => {
+      if (event.target.closest('.terminal-tab-close')) return;
+      startTabRename(tab.id);
+    });
     tabElement.addEventListener('contextmenu', (event) => {
       event.preventDefault();
       showContextMenu(event, tab);
@@ -385,9 +473,84 @@ function renderTabs() {
 
     terminalTabList.appendChild(tabElement);
     tab.tabElement = tabElement;
+
+    if (tab.id === renamingTabId) {
+      enterTabRenameMode(tab, tabElement);
+    }
   }
 
+  isRebuildingTabs = false;
   updateTerminalChrome();
+}
+
+/* --------------------------------------------------------------------------
+   标签重命名（双击触发）
+   -------------------------------------------------------------------------- */
+
+function startTabRename(id) {
+  const tab = terminals.get(id);
+  if (!tab || !tab.tabElement) return;
+
+  renamingTabId = id;
+  tab.renameDraft = tab.title;
+  enterTabRenameMode(tab, tab.tabElement);
+}
+
+function enterTabRenameMode(tab, tabElement) {
+  const titleElement = tabElement.querySelector('.terminal-tab-title');
+  if (!titleElement) return;
+
+  const input = document.createElement('input');
+  input.type = 'text';
+  input.className = 'terminal-tab-title-input';
+  input.maxLength = 64;
+  input.spellcheck = false;
+  input.value = tab.renameDraft ?? tab.title;
+  titleElement.replaceWith(input);
+  input.focus();
+  input.select();
+
+  let finished = false;
+
+  input.addEventListener('keydown', (event) => {
+    event.stopPropagation();
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      finished = true;
+      commitTabRename(tab, input.value);
+    } else if (event.key === 'Escape') {
+      event.preventDefault();
+      finished = true;
+      endTabRename(tab);
+    }
+  });
+
+  input.addEventListener('input', () => {
+    tab.renameDraft = input.value;
+  });
+
+  input.addEventListener('blur', () => {
+    if (finished || isRebuildingTabs) return;
+    finished = true;
+    commitTabRename(tab, input.value);
+  });
+}
+
+function commitTabRename(tab, rawValue) {
+  const newTitle = String(rawValue ?? '').trim();
+  if (newTitle && newTitle !== tab.title) {
+    tab.customTitle = true;
+    tab.title = newTitle;
+  }
+  endTabRename(tab);
+}
+
+function endTabRename(tab) {
+  if (renamingTabId === tab.id) {
+    renamingTabId = null;
+  }
+  tab.renameDraft = null;
+  renderTabs();
 }
 
 /* --------------------------------------------------------------------------
@@ -412,9 +575,12 @@ function buildLaunchOptions(tab) {
 async function openTerminalTab(connection) {
   const id = makeTerminalId();
   const isLocal = connection.type === 'local';
-  const title = isLocal
-    ? `本地终端 ${nextClientTerminalId - 1}`
-    : `${connection.name}`;
+  if (isLocal && !connection.cwd) {
+    const localInfo = await window.electronAPI.getLocalTerminalInfo();
+    connection = { ...connection, cwd: localInfo.cwd };
+  }
+  const titleInfo = getTabTitleInfo(connection);
+  const title = makeTabTitle(titleInfo.baseTitle);
 
   const paneElement = document.createElement('div');
   paneElement.className = 'terminal-pane';
@@ -423,7 +589,11 @@ async function openTerminalTab(connection) {
 
   const tab = {
     id,
+    baseTitle: titleInfo.baseTitle,
     title,
+    titleDetail: titleInfo.detail,
+    customTitle: false,
+    renameDraft: null,
     connection,
     paneElement,
     tabElement: null,
@@ -478,7 +648,10 @@ function activateTerminal(id) {
   if (activeTab) {
     requestAnimationFrame(() => {
       fitTerminal(activeTab);
-      activeTab.terminal.focus();
+      syncTerminalScroll(activeTab, { keepBottom: true });
+      if (renamingTabId !== activeTab.id) {
+        activeTab.terminal.focus();
+      }
     });
   }
 }
@@ -486,6 +659,10 @@ function activateTerminal(id) {
 async function closeTerminalTab(id = activeTerminalId, force = false) {
   const tab = terminals.get(id);
   if (!tab) return;
+
+  if (renamingTabId === id) {
+    renamingTabId = null;
+  }
 
   // 运行中的终端需要确认，避免误关丢失会话
   if (tab.isRunning && !force) {
@@ -854,20 +1031,30 @@ async function captureScreenRegionAndInsertPath() {
     return;
   }
 
-  const result = await window.electronAPI.captureScreenRegion();
-  if (result.cancelled) return;
+  if (isCapturingScreenRegion) return;
 
-  if (!result.success) {
-    showToast(result.error || '截图失败');
-    if (tab.terminal) {
-      tab.terminal.write('\r\n\x1b[31m截图失败: ' + cleanTerminalText(result.error) + '\x1b[0m\r\n');
+  isCapturingScreenRegion = true;
+  btnScreenshot.disabled = true;
+
+  try {
+    const result = await window.electronAPI.captureScreenRegion();
+    if (result.cancelled) return;
+
+    if (!result.success) {
+      showToast(result.error || '截图失败');
+      if (tab.terminal) {
+        tab.terminal.write('\r\n\x1b[31m截图失败: ' + cleanTerminalText(result.error) + '\x1b[0m\r\n');
+      }
+      return;
     }
-    return;
-  }
 
-  window.electronAPI.writeToTerminal(tab.id, quoteShellPath(result.path));
-  showToast('截图路径已插入');
-  tab.terminal.focus();
+    window.electronAPI.writeToTerminal(tab.id, quoteShellPath(result.path));
+    showToast('截图路径已插入');
+    tab.terminal.focus();
+  } finally {
+    isCapturingScreenRegion = false;
+    btnScreenshot.disabled = false;
+  }
 }
 
 async function captureFullscreenAndInsertPath() {
@@ -1100,13 +1287,19 @@ function initSidebarControls() {
   btnHideSidebar.addEventListener('click', () => {
     appContainer.classList.add('sidebar-collapsed');
     saveLayout();
-    requestAnimationFrame(() => fitTerminal());
+    requestAnimationFrame(() => {
+      fitTerminal();
+      syncTerminalScroll();
+    });
   });
 
   btnShowSidebar.addEventListener('click', () => {
     appContainer.classList.remove('sidebar-collapsed');
     saveLayout();
-    requestAnimationFrame(() => fitTerminal());
+    requestAnimationFrame(() => {
+      fitTerminal();
+      syncTerminalScroll();
+    });
   });
 
   let resizing = false;
@@ -1213,7 +1406,10 @@ document.addEventListener('keydown', (e) => {
 window.electronAPI.onTerminalData(({ id, data }) => {
   const tab = terminals.get(id);
   if (tab && tab.terminal) {
-    tab.terminal.write(data);
+    const wasAtBottom = isTerminalAtBottom(tab);
+    tab.terminal.write(data, () => {
+      syncTerminalScroll(tab, { keepBottom: wasAtBottom });
+    });
   }
 });
 
@@ -1221,7 +1417,9 @@ window.electronAPI.onTerminalError(({ id, error }) => {
   const tab = terminals.get(id);
   if (tab && tab.terminal) {
     tab.terminal.writeln('');
-    tab.terminal.write('\x1b[31m错误: ' + cleanTerminalText(error) + '\x1b[0m\r\n');
+    tab.terminal.write('\x1b[31m错误: ' + cleanTerminalText(error) + '\x1b[0m\r\n', () => {
+      syncTerminalScroll(tab, { keepBottom: true });
+    });
   }
 });
 
@@ -1230,9 +1428,15 @@ window.electronAPI.onTerminalExit(({ id, code }) => {
   if (tab && tab.terminal) {
     setTabStatus(tab, 'exited');
     tab.terminal.writeln('');
-    tab.terminal.write('\x1b[33m进程已退出，代码: ' + cleanTerminalText(code) + '\x1b[0m\r\n');
+    tab.terminal.write('\x1b[33m进程已退出，代码: ' + cleanTerminalText(code) + '\x1b[0m\r\n', () => {
+      syncTerminalScroll(tab, { keepBottom: true });
+    });
     showExitOverlay(tab, code);
   }
+});
+
+window.electronAPI.onTerminalCwd(({ id, cwd }) => {
+  updateLocalTerminalCwd(id, cwd);
 });
 
 /* 主进程请求确认关闭窗口（有运行中的终端时） */
@@ -1330,7 +1534,10 @@ function initScreenshotSelection() {
    -------------------------------------------------------------------------- */
 
 function initTerminalEvents() {
-  window.addEventListener('resize', () => fitTerminal());
+  window.addEventListener('resize', () => {
+    fitTerminal();
+    syncTerminalScroll();
+  });
 }
 
 btnAdd.addEventListener('click', () => {
