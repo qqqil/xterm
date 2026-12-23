@@ -1,4 +1,7 @@
-node_modules/
-npm-debug.log*
 *.log
 .DS_Store
+
+# gterm 的构建产物与开发脚手架
+gterm/target/
+gterm/out/
+gterm/.devconfig/

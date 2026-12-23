@@ -1,0 +1,23 @@
+[package]
+name = "gterm"
+version = "0.1.0"
+edition = "2021"
+description = "gterm —— 基于 cpui + rio-vt + portable-pty 的终端管理器"
+license = "MIT"
+
+[[bin]]
+name = "gterm"
+path = "src/main.rs"
+
+[dependencies]
+cpui = { path = "../../cpui/crates/cpui" }
+cpui-notify = { path = "../../cpui/crates/cpui-notify" }
+rio-vt = "0.5.28"
+portable-pty = "0.9"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = 2
+lto = "thin"
+strip = true

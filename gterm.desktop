@@ -1,0 +1,10 @@
+[Desktop Entry]
+Name=gterm
+Comment=gterm terminal manager (local shell / SSH)
+Exec=/home/andy/.local/bin/gterm
+Icon=/home/andy/work/github/xterm/assets/icon.png
+Terminal=false
+Type=Application
+Categories=System;TerminalEmulator;
+Keywords=ssh;terminal;manager;
+StartupWMClass=gterm
