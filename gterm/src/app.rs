@@ -705,6 +705,59 @@ impl Gterm {
         self.connections.clone()
     }
 
+    fn drain_term_events(&mut self, ui: &mut Ui<'_>) {
+        use crate::session::PendingTermEvent;
+        use rio_vt::config::colors::ColorRgb;
+        use rio_vt::event::WindowSize;
+
+        let palette = self.palette;
+        let font_size = self.settings.font_size;
+        let scale = ui.scale_factor();
+        for idx in 0..self.sessions.len() {
+            for ev in self.sessions[idx].take_term_events() {
+                match ev {
+                    PendingTermEvent::CopyText(text) => {
+                        ui.copy_text(text);
+                    }
+                    PendingTermEvent::LoadClipboard(formatter) => {
+                        let text = ui.clipboard_text().unwrap_or_default();
+                        let reply = formatter(&text);
+                        self.sessions[idx].write(reply.as_bytes());
+                    }
+                    PendingTermEvent::ColorRequest(index, formatter) => {
+                        let color = match index {
+                            0 => palette.fg,
+                            1 => palette.bg,
+                            _ => palette.cursor,
+                        };
+                        let reply = formatter(ColorRgb {
+                            r: (color.r * 255.0).round() as u8,
+                            g: (color.g * 255.0).round() as u8,
+                            b: (color.b * 255.0).round() as u8,
+                        });
+                        self.sessions[idx].write(reply.as_bytes());
+                    }
+                    PendingTermEvent::TextAreaSizeRequest(formatter) => {
+                        let cm = crate::view::measure(
+                            ui.font_system(),
+                            Font::mono(font_size),
+                            scale,
+                        );
+                        let s = &self.sessions[idx];
+                        let ws = WindowSize {
+                            rows: s.rows as u16,
+                            cols: s.cols as u16,
+                            width: (s.cols as f32 * cm.cell_w) as u16,
+                            height: (s.rows as f32 * cm.row_h) as u16,
+                        };
+                        let reply = formatter(ws);
+                        self.sessions[idx].write(reply.as_bytes());
+                    }
+                }
+            }
+        }
+    }
+
     /* ---------------------------- 快捷键 ---------------------------- */
 
     fn handle_shortcuts(&mut self, ui: &Ui<'_>) -> Vec<Action> {
@@ -1920,6 +1973,7 @@ impl App for Gterm {
         }
 
         self.flush_command_notifications();
+        self.drain_term_events(ui);
 
         let running = self.sessions.iter().any(|s| s.is_running());
         if self.settings.cursor_blink && running {

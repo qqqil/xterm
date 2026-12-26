@@ -133,9 +133,19 @@ pub fn encode_input(
 
     for shortcut in shortcuts {
         let shortcut = *shortcut;
+        if is_copy_shortcut(shortcut) {
+            if has_selection {
+                continue;
+            }
+            if let KeyCode::Char(c) = shortcut.key {
+                if let Some(byte) = control_char(c, false) {
+                    out.bytes.push(byte);
+                }
+            }
+            continue;
+        }
         if is_paste_shortcut(shortcut)
             || is_app_shortcut(shortcut)
-            || is_copy_shortcut(shortcut)
             || (has_selection && is_plain_c_copy(shortcut))
             || is_scroll_shortcut(shortcut)
         {
@@ -182,9 +192,6 @@ pub fn shortcut_bytes(shortcut: Shortcut, app_cursor: bool) -> Option<Vec<u8>> {
             return Some(out);
         }
         if meta {
-            if is_copy_shortcut(shortcut) {
-                return None;
-            }
             return control_char(c, m.shift).map(|byte| vec![byte]);
         }
         // 普通字符 / Shift+字符：由 text 携带
@@ -450,12 +457,18 @@ mod tests {
     fn ctrl_shift_c_is_copy_not_sigint() {
         let copy = Shortcut::new('c').ctrl().shift();
         assert!(is_copy_shortcut(copy));
-        assert!(encode_input(&[copy], "", false, Mode::NONE, false).bytes.is_empty());
+        assert!(encode_input(&[copy], "", false, Mode::NONE, true).bytes.is_empty());
+        assert_eq!(
+            encode_input(&[copy], "", false, Mode::NONE, false).bytes,
+            vec![0x03]
+        );
         #[cfg(not(target_os = "macos"))]
         {
             let ctrl_insert = Shortcut::new(Key::Insert).ctrl();
             assert!(is_copy_shortcut(ctrl_insert));
-            assert!(encode_input(&[ctrl_insert], "", false, Mode::NONE, false).bytes.is_empty());
+            assert!(encode_input(&[ctrl_insert], "", false, Mode::NONE, true)
+                .bytes
+                .is_empty());
         }
     }
 

@@ -8,7 +8,7 @@ use rio_vt::ansi::CursorShape;
 use rio_vt::crosswords::pos::{Column, Line, Pos, Side};
 use rio_vt::crosswords::style::StyleFlags;
 use rio_vt::crosswords::{Crosswords, Mode};
-use rio_vt::event::VoidListener;
+use crate::session::SessionListener;
 use rio_vt::selection::SelectionRange;
 
 use crate::config::Settings;
@@ -362,7 +362,7 @@ pub struct TermSnapshot {
     pub cursor: Pos,
 }
 
-pub fn snapshot(term: &Crosswords<VoidListener>) -> TermSnapshot {
+pub fn snapshot(term: &Crosswords<SessionListener>) -> TermSnapshot {
     TermSnapshot {
         mode: term.mode(),
         offset: term.display_offset(),

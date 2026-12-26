@@ -7,9 +7,11 @@ use std::time::Instant;
 
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 use rio_vt::ansi::CursorShape;
+use rio_vt::clipboard::ClipboardType;
+use rio_vt::config::colors::ColorRgb;
 use rio_vt::crosswords::grid::Scroll;
 use rio_vt::crosswords::{Crosswords, CrosswordsSize};
-use rio_vt::event::{VoidListener, WindowId};
+use rio_vt::event::{EventListener, RioEvent, WindowId, WindowSize};
 use rio_vt::performer::handler::Processor;
 use cpui::Waker;
 use rio_vt::selection::Selection;
@@ -19,9 +21,70 @@ use crate::config::{expand_tilde, Connection, Settings};
 
 pub use crate::cmdwatch::{CommandStatus, FinishedCommand};
 
+type SharedWriter = Arc<Mutex<Option<Box<dyn Write + Send>>>>;
+
+/// 需要在 UI 线程用剪贴板/调色板处理的 rio-vt 请求（OSC 52 读写、OSC 10/11 颜色查询、CSI 14t 尺寸查询）
+pub enum PendingTermEvent {
+    CopyText(String),
+    LoadClipboard(Arc<dyn Fn(&str) -> String + Sync + Send>),
+    ColorRequest(usize, Arc<dyn Fn(ColorRgb) -> String + Sync + Send>),
+    TextAreaSizeRequest(Arc<dyn Fn(WindowSize) -> String + Sync + Send>),
+}
+
+/// rio-vt 事件接收器：PTY 协议应答直接写回 PTY，剪贴板/颜色/尺寸请求排队给 UI 线程
+#[derive(Clone)]
+pub struct SessionListener {
+    writer: SharedWriter,
+    pending: Arc<Mutex<Vec<PendingTermEvent>>>,
+    waker: Waker,
+}
+
+impl SessionListener {
+    fn write_pty(&self, bytes: &[u8]) {
+        if let Ok(mut slot) = self.writer.lock() {
+            if let Some(writer) = slot.as_mut() {
+                let _ = writer.write_all(bytes);
+                let _ = writer.flush();
+            }
+        }
+    }
+
+    fn push_ui(&self, ev: PendingTermEvent) {
+        if let Ok(mut q) = self.pending.lock() {
+            q.push(ev);
+        }
+        self.waker.wake();
+    }
+}
+
+impl EventListener for SessionListener {
+    fn send_event(&self, event: RioEvent, _id: WindowId) {
+        match event {
+            RioEvent::PtyWrite(_, text) => self.write_pty(text.as_bytes()),
+            RioEvent::ClipboardStore(ClipboardType::Clipboard | ClipboardType::Selection, text) => {
+                self.push_ui(PendingTermEvent::CopyText(text));
+            }
+            RioEvent::ClipboardLoad(_, _, formatter) => {
+                self.push_ui(PendingTermEvent::LoadClipboard(formatter));
+            }
+            RioEvent::ColorRequest(_, index, formatter) => {
+                self.push_ui(PendingTermEvent::ColorRequest(index, formatter));
+            }
+            RioEvent::TextAreaSizeRequest(_, formatter) => {
+                self.push_ui(PendingTermEvent::TextAreaSizeRequest(formatter));
+            }
+            _ => {}
+        }
+    }
+
+    fn send_event_with_high_priority(&self, event: RioEvent, id: WindowId) {
+        self.send_event(event, id);
+    }
+}
+
 /// rio-vt 的终端状态（读取线程写、UI 线程读）
 pub struct TermState {
-    pub term: Crosswords<VoidListener>,
+    pub term: Crosswords<SessionListener>,
     pub parser: Processor,
 }
 
@@ -66,7 +129,6 @@ pub struct Counters {
 
 /// PTY 侧句柄
 struct Io {
-    writer: Box<dyn Write + Send>,
     master: Box<dyn MasterPty + Send>,
     child: Box<dyn Child + Send + Sync>,
 }
@@ -76,6 +138,8 @@ pub struct Session {
     pub kind: SessionKind,
     pub custom_title: Option<String>,
     pub state: Arc<Mutex<TermState>>,
+    writer: SharedWriter,
+    term_events: Arc<Mutex<Vec<PendingTermEvent>>>,
     pub status: SessionStatus,
     pub counters: Arc<Counters>,
     pub preedit: Option<String>,
@@ -121,10 +185,17 @@ impl Session {
         let rows = rows.max(1);
 
         let size = CrosswordsSize::new(cols, rows);
+        let writer: SharedWriter = Arc::new(Mutex::new(None));
+        let term_events: Arc<Mutex<Vec<PendingTermEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let listener = SessionListener {
+            writer: writer.clone(),
+            pending: term_events.clone(),
+            waker: waker.clone(),
+        };
         let term = Crosswords::new(
             size,
             CursorShape::Block,
-            VoidListener,
+            listener,
             WindowId::from(id),
             0,
             settings.scrollback,
@@ -141,6 +212,8 @@ impl Session {
             kind: kind.clone(),
             custom_title: None,
             state,
+            writer: writer.clone(),
+            term_events,
             status: SessionStatus::Running,
             counters,
             preedit: None,
@@ -196,6 +269,9 @@ impl Session {
             .master
             .take_writer()
             .map_err(|e| format!("take writer 失败: {e}"))?;
+        if let Ok(mut slot) = session.writer.lock() {
+            *slot = Some(writer);
+        }
 
         // 读取线程：PTY 字节 → rio-vt 解析 → 请求重绘
         {
@@ -239,7 +315,6 @@ impl Session {
         }
 
         Ok(Io {
-            writer,
             master: pair.master,
             child,
         })
@@ -250,14 +325,21 @@ impl Session {
     }
 
     /// UI 线程读终端状态
-    pub fn with_term<R>(&self, f: impl FnOnce(&Crosswords<VoidListener>) -> R) -> R {
+    pub fn with_term<R>(&self, f: impl FnOnce(&Crosswords<SessionListener>) -> R) -> R {
         let guard = self.state.lock().expect("terminal state poisoned");
         f(&guard.term)
     }
 
-    pub fn with_term_mut<R>(&self, f: impl FnOnce(&mut Crosswords<VoidListener>) -> R) -> R {
+    pub fn with_term_mut<R>(&self, f: impl FnOnce(&mut Crosswords<SessionListener>) -> R) -> R {
         let mut guard = self.state.lock().expect("terminal state poisoned");
         f(&mut guard.term)
+    }
+
+    pub fn take_term_events(&self) -> Vec<PendingTermEvent> {
+        self.term_events
+            .lock()
+            .map(|mut q| std::mem::take(&mut *q))
+            .unwrap_or_default()
     }
 
     /// 写入键盘/鼠标产生的字节
@@ -265,19 +347,23 @@ impl Session {
         if !self.is_running() || bytes.is_empty() {
             return;
         }
-        if let Some(io) = self.io.as_mut() {
-            match io.writer.write_all(bytes) {
-                Ok(()) => {
-                    let _ = io.writer.flush();
-                    self.counters
-                        .tx
-                        .fetch_add(bytes.len() as u64, Ordering::Relaxed);
-                }
-                Err(error) => {
-                    eprintln!("[gterm] 写入 PTY 失败: {error}");
-                    self.status = SessionStatus::Failed(error.to_string());
-                }
+        let mut result = None;
+        if let Ok(mut slot) = self.writer.lock() {
+            if let Some(writer) = slot.as_mut() {
+                result = Some(writer.write_all(bytes).and_then(|()| writer.flush()));
             }
+        }
+        match result {
+            Some(Ok(())) => {
+                self.counters
+                    .tx
+                    .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+            }
+            Some(Err(error)) => {
+                eprintln!("[gterm] 写入 PTY 失败: {error}");
+                self.status = SessionStatus::Failed(error.to_string());
+            }
+            None => {}
         }
     }
 
@@ -522,6 +608,63 @@ fn shorten_home(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io;
+
+    struct VecWriter(Arc<Mutex<Vec<u8>>>);
+
+    impl io::Write for VecWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn listener_forwards_pty_replies_and_queues_clipboard_requests() {
+        let sink = Arc::new(Mutex::new(Vec::new()));
+        let writer: SharedWriter =
+            Arc::new(Mutex::new(Some(Box::new(VecWriter(sink.clone())))));
+        let pending: Arc<Mutex<Vec<PendingTermEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let listener = SessionListener {
+            writer,
+            pending: pending.clone(),
+            waker: Waker::new(|| {}),
+        };
+        let wid = WindowId::from(1);
+
+        listener.send_event(RioEvent::PtyWrite(0, "\x1b[?62;4;6;22;52c".to_owned()), wid);
+        assert_eq!(
+            sink.lock().unwrap().as_slice(),
+            b"\x1b[?62;4;6;22;52c"
+        );
+
+        listener.send_event(
+            RioEvent::ClipboardStore(ClipboardType::Clipboard, "copied".to_owned()),
+            wid,
+        );
+        listener.send_event(
+            RioEvent::ClipboardLoad(
+                0,
+                ClipboardType::Clipboard,
+                Arc::new(|text| format!("osc52-reply:{text}")),
+            ),
+            wid,
+        );
+
+        let mut events = pending.lock().unwrap();
+        assert!(matches!(&events[0], PendingTermEvent::CopyText(t) if t == "copied"));
+        match &events[1] {
+            PendingTermEvent::LoadClipboard(f) => {
+                assert_eq!(f("clip"), "osc52-reply:clip");
+            }
+            _ => panic!("expected LoadClipboard"),
+        }
+        events.clear();
+    }
 
     #[test]
     fn ssh_command_carries_port_and_key() {
