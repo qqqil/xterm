@@ -660,6 +660,9 @@ impl Gterm {
                     let font_changed = settings.font_path != self.settings.font_path;
                     self.settings = settings;
                     self.palette = theme::palette(&self.settings.theme);
+                    for session in &self.sessions {
+                        session.set_palette(self.palette);
+                    }
                     match config::save_settings(&self.settings) {
                         Ok(()) => {
                             self.pending_toast = Some(if font_changed {

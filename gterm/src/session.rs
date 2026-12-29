@@ -7,21 +7,83 @@ use std::time::Instant;
 
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 use rio_vt::ansi::CursorShape;
+use rio_vt::config::colors::{AnsiColor, ColorRgb, NamedColor};
 use rio_vt::crosswords::grid::Scroll;
 use rio_vt::crosswords::{Crosswords, CrosswordsSize};
-use rio_vt::event::{VoidListener, WindowId};
+use rio_vt::event::{EventListener, RioEvent, WindowId};
 use rio_vt::performer::handler::Processor;
 use cpui::Waker;
 use rio_vt::selection::Selection;
 
 use crate::cmdwatch::{self, CommandTrack};
 use crate::config::{expand_tilde, Connection, Settings};
+use crate::theme::{self, Palette};
 
 pub use crate::cmdwatch::{CommandStatus, FinishedCommand};
 
+/// 写回 PTY 的共享句柄。Crosswords 先于 PTY writer 创建，由 open_pty 填入。
+type PtyWriter = Arc<Mutex<Option<Box<dyn Write + Send>>>>;
+
+fn write_to_pty(writer: &PtyWriter, bytes: &[u8]) -> std::io::Result<()> {
+    let mut guard = writer.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(handle) = guard.as_mut() else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotConnected,
+            "PTY 尚未就绪",
+        ));
+    };
+    handle.write_all(bytes)?;
+    handle.flush()
+}
+
+/// rio-vt 事件监听：把终端查询响应（DA1、OSC 11、键盘协议、终端版本等）写回 PTY。
+///
+/// 用 `VoidListener` 会吞掉这些响应，fish 4.x 会因此等待 DA1 应答 10 秒才显示提示符。
+pub struct SessionListener {
+    writer: PtyWriter,
+    palette: Arc<Mutex<Palette>>,
+}
+
+impl SessionListener {
+    fn reply(&self, text: &str) {
+        if !text.is_empty() {
+            let _ = write_to_pty(&self.writer, text.as_bytes());
+        }
+    }
+
+    fn color_rgb(&self, index: usize) -> ColorRgb {
+        let palette = *self.palette.lock().unwrap_or_else(|e| e.into_inner());
+        let color = match index {
+            i if i == NamedColor::Foreground as usize => palette.fg,
+            i if i == NamedColor::Background as usize => palette.bg,
+            i if i == NamedColor::Cursor as usize => palette.cursor,
+            0..=255 => theme::ansi_color(AnsiColor::Indexed(index as u8), palette.fg, &palette),
+            _ => palette.fg,
+        };
+        ColorRgb {
+            r: (color.r.clamp(0.0, 1.0) * 255.0).round() as u8,
+            g: (color.g.clamp(0.0, 1.0) * 255.0).round() as u8,
+            b: (color.b.clamp(0.0, 1.0) * 255.0).round() as u8,
+        }
+    }
+}
+
+impl EventListener for SessionListener {
+    fn send_event(&self, event: RioEvent, _id: WindowId) {
+        match event {
+            RioEvent::PtyWrite(_, text) => self.reply(&text),
+            RioEvent::ColorRequest(_, index, formatter) => {
+                let reply = formatter(self.color_rgb(index));
+                self.reply(&reply);
+            }
+            _ => {}
+        }
+    }
+}
+
 /// rio-vt 的终端状态（读取线程写、UI 线程读）
 pub struct TermState {
-    pub term: Crosswords<VoidListener>,
+    pub term: Crosswords<SessionListener>,
     pub parser: Processor,
 }
 
@@ -66,7 +128,7 @@ pub struct Counters {
 
 /// PTY 侧句柄
 struct Io {
-    writer: Box<dyn Write + Send>,
+    writer: PtyWriter,
     master: Box<dyn MasterPty + Send>,
     child: Box<dyn Child + Send + Sync>,
 }
@@ -84,6 +146,8 @@ pub struct Session {
     pub rows: usize,
     pub command: Arc<Mutex<CommandTrack>>,
     alive: Arc<AtomicBool>,
+    writer: PtyWriter,
+    palette: Arc<Mutex<Palette>>,
     io: Option<Io>,
 }
 
@@ -120,11 +184,17 @@ impl Session {
         let cols = cols.max(2);
         let rows = rows.max(1);
 
+        let writer: PtyWriter = Arc::new(Mutex::new(None));
+        let palette = Arc::new(Mutex::new(theme::palette(&settings.theme)));
+        let listener = SessionListener {
+            writer: writer.clone(),
+            palette: palette.clone(),
+        };
         let size = CrosswordsSize::new(cols, rows);
         let term = Crosswords::new(
             size,
             CursorShape::Block,
-            VoidListener,
+            listener,
             WindowId::from(id),
             0,
             settings.scrollback,
@@ -149,6 +219,8 @@ impl Session {
             rows,
             command: Arc::new(Mutex::new(CommandTrack::default())),
             alive,
+            writer,
+            palette,
             io: None,
         };
 
@@ -196,6 +268,10 @@ impl Session {
             .master
             .take_writer()
             .map_err(|e| format!("take writer 失败: {e}"))?;
+        {
+            let mut slot = session.writer.lock().unwrap_or_else(|e| e.into_inner());
+            *slot = Some(writer);
+        }
 
         // 读取线程：PTY 字节 → rio-vt 解析 → 请求重绘
         {
@@ -239,7 +315,7 @@ impl Session {
         }
 
         Ok(Io {
-            writer,
+            writer: session.writer.clone(),
             master: pair.master,
             child,
         })
@@ -250,14 +326,20 @@ impl Session {
     }
 
     /// UI 线程读终端状态
-    pub fn with_term<R>(&self, f: impl FnOnce(&Crosswords<VoidListener>) -> R) -> R {
+    pub fn with_term<R>(&self, f: impl FnOnce(&Crosswords<SessionListener>) -> R) -> R {
         let guard = self.state.lock().expect("terminal state poisoned");
         f(&guard.term)
     }
 
-    pub fn with_term_mut<R>(&self, f: impl FnOnce(&mut Crosswords<VoidListener>) -> R) -> R {
+    pub fn with_term_mut<R>(&self, f: impl FnOnce(&mut Crosswords<SessionListener>) -> R) -> R {
         let mut guard = self.state.lock().expect("terminal state poisoned");
         f(&mut guard.term)
+    }
+
+    /// 主题切换后更新终端查询（OSC 10/11/12、OSC 4）应答使用的配色
+    pub fn set_palette(&self, palette: Palette) {
+        let mut guard = self.palette.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = palette;
     }
 
     /// 写入键盘/鼠标产生的字节
@@ -266,9 +348,8 @@ impl Session {
             return;
         }
         if let Some(io) = self.io.as_mut() {
-            match io.writer.write_all(bytes) {
+            match write_to_pty(&io.writer, bytes) {
                 Ok(()) => {
-                    let _ = io.writer.flush();
                     self.counters
                         .tx
                         .fetch_add(bytes.len() as u64, Ordering::Relaxed);
@@ -411,6 +492,10 @@ impl Session {
             let _ = io.child.kill();
         }
         self.io = None;
+        {
+            let mut slot = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+            *slot = None;
+        }
         self.alive.store(false, Ordering::Relaxed);
         if self.status == SessionStatus::Running {
             self.status = SessionStatus::Exited(0);
@@ -596,5 +681,80 @@ mod tests {
                 Some("demo")
             );
         }
+    }
+
+    struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for SharedBuf {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn listener_with_capture() -> (SessionListener, Arc<Mutex<Vec<u8>>>) {
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let writer: PtyWriter = Arc::new(Mutex::new(Some(Box::new(SharedBuf(captured.clone())))));
+        let listener = SessionListener {
+            writer,
+            palette: Arc::new(Mutex::new(theme::palette("gterm-dark"))),
+        };
+        (listener, captured)
+    }
+
+    #[test]
+    fn terminal_queries_are_answered_through_listener() {
+        let (listener, captured) = listener_with_capture();
+        let mut term = Crosswords::new(
+            CrosswordsSize::new(20, 5),
+            CursorShape::Block,
+            listener,
+            WindowId::from(1),
+            0,
+            100,
+        );
+        let mut parser = Processor::default();
+        // fish 启动时会查询 DA1（无应答会阻塞 10 秒）、OSC 11 背景色、键盘协议与终端版本
+        parser.advance(
+            &mut term,
+            b"\x1b[0c\x1b]11;?\x1b\\\x1b[?u\x1b[>0q",
+        );
+        let out = String::from_utf8(captured.lock().unwrap().clone()).unwrap();
+        assert!(
+            out.contains("\x1b[?62;4;6;22;52c"),
+            "缺少 DA1 应答: {out:?}"
+        );
+        assert!(
+            out.contains("\x1b]11;rgb:1b1b/1b1b/1f1f\x1b\\"),
+            "OSC 11 背景色应答不对: {out:?}"
+        );
+        assert!(out.contains("\x1b[?0u"), "缺少键盘协议应答: {out:?}");
+        assert!(out.contains("\x1bP>|Rio"), "缺少终端版本应答: {out:?}");
+    }
+
+    #[test]
+    fn palette_is_used_for_color_query_replies() {
+        let (listener, captured) = listener_with_capture();
+        let palette = Arc::new(Mutex::new(theme::palette("solarized-dark")));
+        let listener = SessionListener {
+            palette: palette.clone(),
+            ..listener
+        };
+        let mut term = Crosswords::new(
+            CrosswordsSize::new(20, 5),
+            CursorShape::Block,
+            listener,
+            WindowId::from(1),
+            0,
+            100,
+        );
+        let mut parser = Processor::default();
+        parser.advance(&mut term, b"\x1b]11;?\x1b\\");
+        let out = String::from_utf8(captured.lock().unwrap().clone()).unwrap();
+        assert!(out.contains("\x1b]11;rgb:0000/2b2b/3636\x1b\\"), "{out:?}");
     }
 }
