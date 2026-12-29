@@ -14,7 +14,7 @@ ICON_BASE="$HOME/.local/share/icons/hicolor"
 
 echo "==> 构建 gterm (release)"
 if command -v cargo >/dev/null 2>&1; then
-  (cd "$GTERM_DIR" && cargo +stable build --release)
+  (cd "$GTERM_DIR" && cargo build --release)
 elif [ -x "$GTERM_BIN" ]; then
   echo "==> 未找到 cargo，使用已有二进制: $GTERM_BIN"
 else
