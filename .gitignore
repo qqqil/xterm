@@ -5,3 +5,6 @@
 gterm/target/
 gterm/out/
 gterm/.devconfig/
+
+# gterm-web 的构建产物
+gterm-web/target/

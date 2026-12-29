@@ -5,6 +5,15 @@
 
 ![gterm 运行截图](out/shot-cpui.png)
 
+## 多端共享（手机 / 平板）
+
+gterm 是本机原生界面，本身不联网。想在手机上操作同一批终端，把会话放到服务器的 tmux 里：
+
+- 电脑：gterm 新建 SSH 标签连服务器，执行 `tmux new -A -s main`；
+- 手机：用浏览器打开服务器上的 [gterm-web](../gterm-web/README.md)（同一个 tmux 会话，带按键栏和触摸滑动），或用 JuiceSSH / Termius 等 SSH 客户端 `tmux new -A -s main`。
+
+两端是同一个画面，谁输入都即时生效；tmux 会话常驻，手机锁屏或断网不丢进度。
+
 ## 当前状态（v0.1）
 
 已经能用：
