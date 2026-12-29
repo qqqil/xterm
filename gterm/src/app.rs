@@ -9,6 +9,7 @@ use std::time::Duration;
 use cpui::{App, Color, CursorIcon, Font, Key, KeyCode, Rect, Shortcut, Sizing, Ui, Window};
 use rio_vt::selection::{Selection, SelectionType};
 
+use crate::clipboard;
 use crate::config::{self, Connection, Settings};
 use crate::input::{self, MouseButton, MouseEvent};
 use crate::layout::{Layout, SplitDir};
@@ -681,10 +682,12 @@ impl Gterm {
                 }
                 Action::CopyText(text) => {
                     let chars = text.chars().count();
+                    clipboard::copy_to_wayland(&text);
                     ui.copy_text(text);
                     self.pending_toast = Some(format!("已复制 {chars} 个字符"));
                 }
                 Action::AutoCopy(text) => {
+                    clipboard::copy_to_wayland(&text);
                     ui.copy_text(text);
                 }
                 Action::Quit => {
@@ -1467,7 +1470,13 @@ fn render_pane(ui: &mut Ui<'_>, session_id: u64, ctx: &mut PaneCtx<'_>) {
     let ime_data = ui
         .ime_on(&area)
         .map(|ime| (ime.text().to_owned(), ime.pasted(), ime.preedit().to_owned()));
-    if let Some((text, pasted, preedit)) = ime_data {
+    if let Some((mut text, pasted, preedit)) = ime_data {
+        if pasted {
+            // cpui 的 Ctrl+V 读的是 X11 剪贴板；Wayland 会话下改用 Wayland 剪贴板内容
+            if let Some(wayland) = clipboard::wayland_text() {
+                text = wayland;
+            }
+        }
         let shortcuts = ui.input().shortcuts.clone();
         let enc = input::encode_input(&shortcuts, &text, pasted, snap.mode, has_sel);
         if !enc.bytes.is_empty() {
@@ -1727,7 +1736,9 @@ fn render_pane(ui: &mut Ui<'_>, session_id: u64, ctx: &mut PaneCtx<'_>) {
         ui.focus(&area);
         if settings.right_click_paste && !shift {
             session.view.ctx_menu = None;
-            if let Some(text) = ui.clipboard_text().filter(|t| !t.is_empty()) {
+            if let Some(text) = clipboard::paste_text(|| ui.clipboard_text())
+                .filter(|t| !t.is_empty())
+            {
                 let bytes = input::encode_input(&[], &text, true, snap.mode, false).bytes;
                 if !bytes.is_empty() {
                     session.write(&bytes);
@@ -1817,7 +1828,9 @@ fn render_pane(ui: &mut Ui<'_>, session_id: u64, ctx: &mut PaneCtx<'_>) {
             }
         }
         Some(MenuPick::Paste) => {
-            if let Some(text) = ui.clipboard_text().filter(|t| !t.is_empty()) {
+            if let Some(text) = clipboard::paste_text(|| ui.clipboard_text())
+                .filter(|t| !t.is_empty())
+            {
                 let bytes = input::encode_input(&[], &text, true, snap.mode, false).bytes;
                 if !bytes.is_empty() {
                     session.write(&bytes);

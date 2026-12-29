@@ -42,7 +42,7 @@
 
 已知限制：
 
-- **剪贴板走 X11/XWayland**：cpui 的 Linux 剪贴板实现是 X11 `CLIPBOARD`，在 KDE Wayland 下依赖 XWayland 桥接；用 `wl-copy` 直接写 Wayland 剪贴板的文本在实测中读不到，用 `xclip` 写 X11 剪贴板后可正常粘贴。从 Wayland 应用复制的内容是否已同步取决于桌面环境。
+- **剪贴板**：Wayland 会话下通过 `wl-clipboard`（`wl-paste` / `wl-copy`）读写 Wayland 剪贴板，同时仍写入 X11 `CLIPBOARD` 以兼容 XWayland 应用；未安装 `wl-clipboard` 或非 Wayland 会话时回退到 cpui 的 X11 实现。KDE Wayland 下 X11 与 Wayland 剪贴板可能互不同步（gterm 选中即复制会一直持有 X11 剪贴板，之后 Wayland 应用复制的新内容进不到 X11），因此 Wayland 会话以 Wayland 剪贴板为准。
 - **字体文件改动需重启**：cpui 的 `FontSet` 在启动时通过 `Options::fonts` 传入，运行中可即时改字号与主题，但替换自定义字体文件要重启 gterm。
 - **设置里的 Shell / 回滚行数**对新开终端生效（应在创建会话时确定）。
 - **命令状态检测**：本地 bash/zsh 自动注入 OSC 133 集成脚本（放在 `~/.config/gterm/shell-integration/`，不改用户的 `.bashrc`/`.zshrc`），精确上报开始与退出码；其它 shell 在 Linux 下回退用 `/proc/<pid>/stat` 前台进程组检测（无退出码时完成显示绿色）。SSH 会话若远端 shell 支持 OSC 133 也会上报状态。
@@ -60,6 +60,7 @@ cargo build --release
 
 依赖：`cpui 0.4.0`（当前用本机工作区路径 `../../cpui/crates/cpui`，含 IME/canvas 最新修复；
 正式发布时可换成 crates.io 的 `cpui = "0.4"`）、`rio-vt 0.5.28`、`portable-pty 0.9`、`serde/serde_json`。
+Wayland 会话下可选依赖系统命令 `wl-clipboard`（`wl-paste` / `wl-copy`）读写 Wayland 剪贴板，缺少时回退 X11 剪贴板。
 
 ## 快捷键
 
