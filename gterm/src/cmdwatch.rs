@@ -1,5 +1,6 @@
 //! 命令执行状态跟踪（OSC 133 shell 集成 + Linux 前台进程组兜底）与 shell 集成脚本生成。
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -53,9 +54,20 @@ impl Default for CommandTrack {
 }
 
 static SEQ: AtomicU64 = AtomicU64::new(1);
+static FINISHED: AtomicU64 = AtomicU64::new(0);
 
 fn next_seq() -> u64 {
     SEQ.fetch_add(1, Ordering::Relaxed)
+}
+
+/// 命令状态每变一次加一：标签栏据此判断要不要重算摘要
+pub fn current_seq() -> u64 {
+    SEQ.load(Ordering::Relaxed)
+}
+
+/// 每有一条命令结束加一：通知逻辑据此判断有没有新东西要处理
+pub fn finished_seq() -> u64 {
+    FINISHED.load(Ordering::Relaxed)
 }
 
 impl CommandTrack {
@@ -64,9 +76,6 @@ impl CommandTrack {
     }
 
     pub fn take_finished(&mut self) -> Vec<FinishedCommand> {
-        if self.finished.len() > 64 {
-            self.finished.drain(..self.finished.len() - 64);
-        }
         std::mem::take(&mut self.finished)
     }
 
@@ -137,38 +146,43 @@ impl CommandTrack {
             duration_ms,
             exit_code,
         });
+        // 只保留最近 64 条：通知关掉时没人来取，也不能无限增长
+        if self.finished.len() > 64 {
+            self.finished.drain(..self.finished.len() - 64);
+        }
+        FINISHED.fetch_add(1, Ordering::Relaxed);
     }
 
-    fn observe_foreground(&mut self, state: char, pgrp: i32, tpgid: i32) {
-        if state == 'Z' || tpgid <= 0 || pgrp <= 0 {
-            return;
+    /// 返回命令状态是否变了（后台轮询线程据此决定要不要请求一帧）
+    fn observe_foreground(&mut self, state: char, pgrp: i32, tpgid: i32) -> bool {
+        let before = (self.status, self.seq);
+        if state != 'Z' && tpgid > 0 && pgrp > 0 {
+            if tpgid != pgrp {
+                self.shell_prompt_since = None;
+                self.begin(Some(tpgid));
+            } else if self.active.is_none() {
+                self.shell_prompt_since = None;
+            } else if !self.uses_shell_integration {
+                self.complete(None);
+            } else {
+                match self.shell_prompt_since {
+                    None => self.shell_prompt_since = Some(Instant::now()),
+                    Some(since) if since.elapsed().as_millis() >= 1500 => self.complete(None),
+                    Some(_) => {}
+                }
+            }
         }
-        if tpgid != pgrp {
-            self.shell_prompt_since = None;
-            self.begin(Some(tpgid));
-            return;
-        }
-
-        if self.active.is_none() {
-            self.shell_prompt_since = None;
-            return;
-        }
-        if !self.uses_shell_integration {
-            self.complete(None);
-            return;
-        }
-
-        match self.shell_prompt_since {
-            None => self.shell_prompt_since = Some(Instant::now()),
-            Some(since) if since.elapsed().as_millis() >= 1500 => self.complete(None),
-            Some(_) => {}
-        }
+        (self.status, self.seq) != before
     }
 }
 
 /// 从 PTY 输出中提取并剥离 OSC 133（保留其它 OSC 如标题/cwd），返回给 rio-vt 的字节。
-pub fn process_pty_output(data: &[u8], track: &Arc<Mutex<CommandTrack>>) -> Vec<u8> {
+pub fn process_pty_output<'a>(data: &'a [u8], track: &Arc<Mutex<CommandTrack>>) -> Cow<'a, [u8]> {
     let mut guard = track.lock().unwrap_or_else(|e| e.into_inner());
+    // 快速路径：没有挂起的 OSC 尾部、这一块也没有 OSC 起始符 → 原样透传，不分配不拷贝
+    if guard.osc_tail.is_empty() && find_subslice(data, b"\x1b]").is_none() {
+        return Cow::Borrowed(data);
+    }
     let mut events = Vec::new();
     let cleaned = filter_osc133(data, &mut guard.osc_tail, &mut |payload| {
         events.push(payload.to_owned());
@@ -176,7 +190,7 @@ pub fn process_pty_output(data: &[u8], track: &Arc<Mutex<CommandTrack>>) -> Vec<
     for payload in events {
         guard.handle_osc133(&payload);
     }
-    cleaned
+    Cow::Owned(cleaned)
 }
 
 pub fn take_osc_tail(track: &Arc<Mutex<CommandTrack>>) -> Vec<u8> {
@@ -184,11 +198,7 @@ pub fn take_osc_tail(track: &Arc<Mutex<CommandTrack>>) -> Vec<u8> {
     std::mem::take(&mut guard.osc_tail)
 }
 
-fn filter_osc133(
-    data: &[u8],
-    tail: &mut Vec<u8>,
-    on_event: &mut dyn FnMut(&str),
-) -> Vec<u8> {
+fn filter_osc133(data: &[u8], tail: &mut Vec<u8>, on_event: &mut dyn FnMut(&str)) -> Vec<u8> {
     let mut buf = std::mem::take(tail);
     buf.extend_from_slice(data);
 
@@ -290,29 +300,32 @@ fn command_line_of(pgid: i32) -> String {
         .unwrap_or_default()
 }
 
+/// 读一次 `/proc/<pid>/stat`，更新前台进程组带来的命令状态变化；返回状态是否变了
 #[cfg(target_os = "linux")]
-pub fn poll_foreground(shell_pid: u32, track: &Arc<Mutex<CommandTrack>>) {
+pub fn poll_foreground(shell_pid: u32, track: &Arc<Mutex<CommandTrack>>) -> bool {
     let Ok(stat) = std::fs::read_to_string(format!("/proc/{shell_pid}/stat")) else {
-        return;
+        return false;
     };
     let Some(close_paren) = stat.rfind(')') else {
-        return;
+        return false;
     };
     let fields: Vec<&str> = stat[close_paren + 1..].split_whitespace().collect();
     if fields.len() < 6 {
-        return;
+        return false;
     }
     let state = fields[0].chars().next().unwrap_or('S');
     let (Ok(pgrp), Ok(tpgid)) = (fields[2].parse::<i32>(), fields[5].parse::<i32>()) else {
-        return;
+        return false;
     };
 
     let mut guard = track.lock().unwrap_or_else(|e| e.into_inner());
-    guard.observe_foreground(state, pgrp, tpgid);
+    guard.observe_foreground(state, pgrp, tpgid)
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn poll_foreground(_shell_pid: u32, _track: &Arc<Mutex<CommandTrack>>) {}
+pub fn poll_foreground(_shell_pid: u32, _track: &Arc<Mutex<CommandTrack>>) -> bool {
+    false
+}
 
 pub struct ShellIntegration {
     pub bash_rc_path: PathBuf,
@@ -326,7 +339,7 @@ pub fn shell_integration_for(shell_name: &str) -> Option<ShellIntegration> {
     prepare_shell_integration().ok()
 }
 
-fn shell_quote(value: &str) -> String {
+pub(crate) fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
@@ -419,9 +432,30 @@ mod tests {
     }
 
     #[test]
+    fn plain_output_is_passed_through_without_copying() {
+        let t = track();
+        assert!(matches!(
+            process_pty_output(b"plain output\r\n", &t),
+            Cow::Borrowed(_)
+        ));
+    }
+
+    #[test]
+    fn finished_seq_advances_with_every_finished_command() {
+        let before = finished_seq();
+        let mut t = CommandTrack::default();
+        t.handle_osc133("C");
+        t.handle_osc133("D;0");
+        assert!(finished_seq() > before);
+    }
+
+    #[test]
     fn osc133_is_stripped_and_other_osc_preserved() {
         let t = track();
-        let out = feed(&t, &[b"hello \x1b]0;title\x07\x1b]133;C\x07world\x1b]133;D;1\x1b\\!"]);
+        let out = feed(
+            &t,
+            &[b"hello \x1b]0;title\x07\x1b]133;C\x07world\x1b]133;D;1\x1b\\!"],
+        );
         assert_eq!(out, b"hello \x1b]0;title\x07world!");
         let (status, code, _) = t.lock().unwrap().snapshot();
         assert_eq!(status, CommandStatus::Error);
@@ -463,6 +497,16 @@ mod tests {
         // 空命令（如初始提示符 D;0）不产生结束事件
         t.handle_osc133("D;0");
         assert!(t.take_finished().is_empty());
+    }
+
+    #[test]
+    fn observe_foreground_reports_whether_status_changed() {
+        let mut t = CommandTrack::default();
+        assert!(t.observe_foreground('S', 100, 200));
+        assert!(!t.observe_foreground('S', 100, 200));
+        assert!(t.observe_foreground('S', 100, 100));
+        assert!(!t.observe_foreground('S', 100, 100));
+        assert!(!t.observe_foreground('Z', 100, 100));
     }
 
     #[test]

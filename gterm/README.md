@@ -23,7 +23,7 @@
 | 鼠标上报 | 按 `?1000/?1002/?1003/?1006` 模式向 vim/tmux 等程序上报，SGR 与传统编码都支持 |
 | 输入法 | cpui/winit 原生 `Ime` 事件（commit/preedit），预编辑串显示在左下角，候选框跟随终端光标 |
 | 缩放 | `Ctrl+=` / `Ctrl+-` / `Ctrl+0`，状态栏按钮，字号持久化 |
-| 设置 | 字号、回滚行数、主题（3 套）、Shell、自定义字体、光标闪烁、选中即复制、右键直接粘贴、命令通知开关与最短时长 |
+| 设置 | 字号、回滚行数、主题（3 套）、Shell、自定义字体、光标闪烁、选中即复制、右键直接粘贴、命令通知开关与最短时长、OSC 52 剪贴板读写开关（写入默认开、上限 1 MiB；读取默认关） |
 | 命令状态圆点 | 标签标题旁小圆点：黄=命令运行中、绿=完成（含空闲就绪）、红=非零退出/出错；悬停提示含退出码 |
 | 命令结束通知 | 命令运行结束通过系统通知服务（`cpui-notify` / D-Bus）弹窗提醒，失败时标题带退出码；默认开启、最短时长 3 秒可配；点击通知聚焦窗口并切到对应标签 |
 | 退出重连 | 进程退出后在该分页显示重连面板，可一键重连（保持标签与分页位置） |
@@ -43,6 +43,7 @@
 已知限制：
 
 - **剪贴板走 X11/XWayland**：cpui 的 Linux 剪贴板实现是 X11 `CLIPBOARD`，在 KDE Wayland 下依赖 XWayland 桥接；用 `wl-copy` 直接写 Wayland 剪贴板的文本在实测中读不到，用 `xclip` 写 X11 剪贴板后可正常粘贴。从 Wayland 应用复制的内容是否已同步取决于桌面环境。
+- **OSC 52 读取默认关闭**：终端里的程序（包括 SSH 远端）默认不能读本机剪贴板，可在设置里打开；写入默认开启，超过 1 MiB 的内容会被忽略。
 - **字体文件改动需重启**：cpui 的 `FontSet` 在启动时通过 `Options::fonts` 传入，运行中可即时改字号与主题，但替换自定义字体文件要重启 gterm。
 - **设置里的 Shell / 回滚行数**对新开终端生效（应在创建会话时确定）。
 - **命令状态检测**：本地 bash/zsh 自动注入 OSC 133 集成脚本（放在 `~/.config/gterm/shell-integration/`，不改用户的 `.bashrc`/`.zshrc`），精确上报开始与退出码；其它 shell 在 Linux 下回退用 `/proc/<pid>/stat` 前台进程组检测（无退出码时完成显示绿色）。SSH 会话若远端 shell 支持 OSC 133 也会上报状态。
@@ -59,7 +60,8 @@ cargo build --release
 ```
 
 依赖：`cpui 0.4.0`（当前用本机工作区路径 `../../cpui/crates/cpui`，含 IME/canvas 最新修复；
-正式发布时可换成 crates.io 的 `cpui = "0.4"`）、`rio-vt 0.5.28`、`portable-pty 0.9`、`serde/serde_json`。
+正式发布时可换成 crates.io 的 `cpui = "0.4"`）、`rio-vt 0.5.28`、`portable-pty 0.9`、`serde/serde_json`、
+unix 下的 `libc`（关闭分页时给进程组发信号）。
 
 ## 快捷键
 
@@ -68,6 +70,7 @@ cargo build --release
 | `Ctrl+Shift+T` | 新建本地终端 |
 | `Ctrl+Shift+W` | 关闭当前标签（含其中全部分页，运行中会确认） |
 | `Ctrl+Shift+K` | 关闭当前分页（若标签只剩一个分页则关闭标签） |
+| `Ctrl+Shift+R` | 重新连接当前分页（运行中会先确认） |
 | `Ctrl+Shift+D` | 在当前分页右侧新增分页（左右分页） |
 | `Ctrl+Shift+E` | 在当前分页下方新增分页（上下分页） |
 | `Ctrl+Shift+N` | 新建连接 |
@@ -95,7 +98,8 @@ cargo build --release
 
 ## 渲染
 
-- 终端区是一个 cpui `custom_area`（`App::paint`），每帧按 rio-vt 可见行绘制：
+- 终端区是一个 cpui `custom_area`（`App::paint`），带 `revision`：终端内容、滚动位置、选区、光标闪烁相位、IME 预编辑串、主题/字号、缩放与字体版本都没变时不重绘；
+- 绘制时先在状态锁内把可见网格拍成快照，锁外再画（读线程解析输出不会被绘制卡住）：
   - `Frame::metrics(Font::mono(font_size))` 得到统一格宽/基线；
   - 背景按连续同色段合并成矩形；
   - 文本逐格调用 `Frame::cell_char`（宽字符占 2 格，盒绘/块元素自动贴合像素网格，粗体/斜体由 `Font::bold/italic` 合成）；
@@ -124,7 +128,7 @@ cargo build --release
 ## 测试与验证
 
 ```bash
-cargo test                                     # 37 项单测：输入编码、鼠标协议、配置兼容、分页布局树、配色、度量/命中、命令状态与 OSC 133
+cargo test                                     # 69 项单测：输入编码、鼠标协议、配置兼容、分页布局树、配色、度量/命中、命令状态与 OSC 133、重绘版本号、唤醒合并、写线程不阻塞、关闭不阻塞、原子写入
 GTERM_PROBE=1 cargo run                        # 自动执行探测命令并每 2s 打印 PTY/帧统计
 GTERM_PROBE=1 GTERM_FLOOD=10000 cargo run      # 压力测试：灌入 1 万行带色中文输出
 GTERM_TABS=3 GTERM_PROBE=1 cargo run           # 多标签
@@ -140,7 +144,10 @@ GTERM_TABS=3 GTERM_PROBE=1 cargo run           # 多标签
 
 ## 踩过的坑（cpui 版）
 
-- **Tab 被 cpui 焦点系统用于切换焦点**：终端聚焦时在 `App::ui` 开头用 `ui.take_key(Key::Tab)` 取走并写入 PTY，否则按 Tab 会跳去侧栏按钮。
+- **Tab 被 cpui 焦点系统用于切换焦点**：终端聚焦时在 `App::ui` 开头用 `ui.take_key(Key::Tab)` 取走并写入 PTY，否则按 Tab 会跳去侧栏按钮。`take_key` 会连带删掉带 Ctrl/Shift 的 Tab 快捷键，所以只取无修饰键的 Tab，带 Ctrl 的留给标签切换。
+- **`custom_area` 的 `revision`**：不带时每帧都重绘；带上后只有 revision 或位置变了才重绘。revision 必须覆盖所有会影响画面的状态（内容、滚动位置、选区、光标闪烁、预编辑串、主题字号、缩放、字体版本）。
+- **portable-pty 的 `Child::kill()` 在 unix 上是 SIGHUP + 同步等 200ms 再 SIGKILL**：关闭分页不能直接调它（会卡 UI 线程），改成后台线程给 shell 的进程组发 SIGHUP、宽限 300ms 后 SIGKILL。
+- **PTY 写入会阻塞**（子进程不读 stdin、缓冲写满）：键盘、粘贴和协议应答都交给专用写线程，读线程在持有状态锁时不再写 PTY。
 - **Ctrl+C/X/A/Z 在 cpui 里是编辑键**：`input.shortcuts` 仍保留原始 `Ctrl+字符`；编码层自己把无 Shift 的 Ctrl+C 还原成 `0x03`、Ctrl+X 还原成 `0x18`，Ctrl+Shift+C 才是复制；粘贴由 cpui 把剪贴板文本放进 `Ime::text()` 并带 `pasted` 标志。
 - **`Input` 按帧聚合**：`text` 与 `shortcuts` 分开给出，同帧内粘贴/按键与文本混排的极窄时序边界需要实测；普通输入和粘贴路径正常。
 - **cpui `Frame` 裁剪**：绘制时把 `custom_area` 的 `rect` 作为 `clip` 传入，越界内容不会溢出到侧栏/状态栏。

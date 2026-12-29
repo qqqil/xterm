@@ -70,8 +70,30 @@ impl Layout {
             }
             Layout::Leaf(_) => false,
             Layout::Split { first, second, .. } => {
-                first.split(target, new_id, dir, size)
-                    || second.split(target, new_id, dir, size)
+                first.split(target, new_id, dir, size) || second.split(target, new_id, dir, size)
+            }
+        }
+    }
+
+    /// 终端区域尺寸变化后，按比例调整各切分的大小（窗口缩放、侧栏开关）。
+    pub fn rescale(&mut self, fx: f32, fy: f32) {
+        match self {
+            Layout::Leaf(_) => {}
+            Layout::Split {
+                dir,
+                size,
+                first,
+                second,
+            } => {
+                let factor = match dir {
+                    SplitDir::LeftRight => fx,
+                    SplitDir::TopBottom => fy,
+                };
+                if factor.is_finite() && factor > 0.0 {
+                    *size *= factor;
+                }
+                first.rescale(fx, fy);
+                second.rescale(fx, fy);
             }
         }
     }
@@ -170,6 +192,45 @@ mod tests {
         let (layout, removed) = layout.remove(2);
         assert!(removed);
         assert!(layout.is_none());
+    }
+
+    #[test]
+    fn rescale_keeps_proportions_after_a_window_resize() {
+        let mut layout = Layout::leaf(1);
+        assert!(layout.split(1, 2, SplitDir::LeftRight, 400.0));
+        assert!(layout.split(2, 3, SplitDir::TopBottom, 200.0));
+        layout.rescale(2.0, 0.5);
+        match &layout {
+            Layout::Split {
+                dir: SplitDir::LeftRight,
+                size,
+                first,
+                second,
+            } => {
+                assert_eq!(*size, 800.0);
+                assert!(matches!(**first, Layout::Leaf(1)));
+                match &**second {
+                    Layout::Split {
+                        dir: SplitDir::TopBottom,
+                        size,
+                        ..
+                    } => assert_eq!(*size, 100.0),
+                    _ => panic!("嵌套切分应保留"),
+                }
+            }
+            _ => panic!("应保留左右切分"),
+        }
+    }
+
+    #[test]
+    fn rescale_ignores_invalid_factors() {
+        let mut layout = Layout::leaf(1);
+        assert!(layout.split(1, 2, SplitDir::LeftRight, 400.0));
+        layout.rescale(f32::NAN, 0.0);
+        match &layout {
+            Layout::Split { size, .. } => assert_eq!(*size, 400.0),
+            _ => panic!("应保留切分"),
+        }
     }
 
     #[test]

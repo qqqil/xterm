@@ -28,5 +28,8 @@ fn main() -> Result<(), cpui::Error> {
         .min_size(640, 400)
         .fonts(fonts);
 
-    cpui::run(options, app::Gterm::new(settings, loaded_fonts, harness, probe))
+    cpui::run(
+        options,
+        app::Gterm::new(settings, loaded_fonts, harness, probe),
+    )
 }

@@ -54,7 +54,7 @@ pub fn is_copy_shortcut(shortcut: Shortcut) -> bool {
     if command(m)
         && m.shift
         && !m.alt
-        && matches!(shortcut.key, KeyCode::Char(c) if c.to_ascii_lowercase() == 'c')
+        && matches!(shortcut.key, KeyCode::Char(c) if c.eq_ignore_ascii_case(&'c'))
     {
         return true;
     }
@@ -68,7 +68,9 @@ pub fn is_copy_shortcut(shortcut: Shortcut) -> bool {
 /// cpui 处理粘贴的快捷键（文本已由框架放进 `text`）
 pub fn is_paste_shortcut(shortcut: Shortcut) -> bool {
     match shortcut.key {
-        KeyCode::Char(c) => c.to_ascii_lowercase() == 'v' && command(shortcut.mods) && !shortcut.mods.alt,
+        KeyCode::Char(c) => {
+            c.eq_ignore_ascii_case(&'v') && command(shortcut.mods) && !shortcut.mods.alt
+        }
         KeyCode::Named(Key::Insert) => {
             !cfg!(target_os = "macos") && shortcut.mods.shift && !shortcut.mods.ctrl
         }
@@ -82,7 +84,7 @@ pub fn is_plain_c_copy(shortcut: Shortcut) -> bool {
     command(m)
         && !m.shift
         && !m.alt
-        && matches!(shortcut.key, KeyCode::Char(c) if c.to_ascii_lowercase() == 'c')
+        && matches!(shortcut.key, KeyCode::Char(c) if c.eq_ignore_ascii_case(&'c'))
 }
 
 /// Shift+PageUp/PageDown/Home/End：滚回浏览
@@ -94,6 +96,24 @@ pub fn is_scroll_shortcut(shortcut: Shortcut) -> bool {
             shortcut.key,
             KeyCode::Named(Key::PageUp | Key::PageDown | Key::Home | Key::End)
         )
+}
+
+/// 无 Ctrl/Alt/Cmd 的 Tab：终端聚焦时由应用取走写入 PTY；带修饰键的 Tab 留给标签切换。
+pub fn is_plain_tab(shortcut: Shortcut) -> bool {
+    shortcut.key == KeyCode::Named(Key::Tab)
+        && !shortcut.mods.ctrl
+        && !shortcut.mods.cmd
+        && !shortcut.mods.alt
+}
+
+/// Ctrl/Cmd+Tab 切到下（或上）一个标签；其它 Tab 不切
+pub fn tab_switch_step(shortcut: Shortcut) -> Option<i32> {
+    let m = shortcut.mods;
+    if shortcut.key == KeyCode::Named(Key::Tab) && command(m) {
+        Some(if m.shift { -1 } else { 1 })
+    } else {
+        None
+    }
 }
 
 /// 把一帧的 cpui 键盘/IME/粘贴输入编码成终端输入。
@@ -300,9 +320,8 @@ fn modified_named(key: Key, mods: Mods, app_cursor: bool) -> Option<Vec<u8>> {
 }
 
 fn plain_named(key: Key, app_cursor: bool) -> Option<Vec<u8>> {
-    let seq = |normal: &str, app: &str| {
-        Some(if app_cursor { app } else { normal }.as_bytes().to_vec())
-    };
+    let seq =
+        |normal: &str, app: &str| Some(if app_cursor { app } else { normal }.as_bytes().to_vec());
     match key {
         Key::Enter => Some(b"\r".to_vec()),
         Key::Backspace => Some(vec![0x7f]),
@@ -368,7 +387,7 @@ pub fn encode_mouse(event: MouseEvent, col: usize, row: usize, sgr: bool) -> Opt
         MouseEvent::Release(MouseButton::Primary) => (0, true),
         MouseEvent::Release(MouseButton::Middle) => (1, true),
         MouseEvent::Release(MouseButton::Secondary) => (2, true),
-        MouseEvent::Drag(MouseButton::Primary) => (0 + 32, false),
+        MouseEvent::Drag(MouseButton::Primary) => (32, false),
         MouseEvent::Drag(MouseButton::Middle) => (1 + 32, false),
         MouseEvent::Drag(MouseButton::Secondary) => (2 + 32, false),
         MouseEvent::Move => (3 + 32, false),
@@ -427,7 +446,10 @@ mod tests {
     #[test]
     fn app_cursor_mode_switches_arrow_encoding() {
         let up = [named(Key::Up)];
-        assert_eq!(encode_input(&up, "", false, Mode::NONE, false).bytes, b"\x1b[A");
+        assert_eq!(
+            encode_input(&up, "", false, Mode::NONE, false).bytes,
+            b"\x1b[A"
+        );
         assert_eq!(
             encode_input(&up, "", false, Mode::APP_CURSOR, false).bytes,
             b"\x1bOA"
@@ -448,16 +470,27 @@ mod tests {
 
     #[test]
     fn ctrl_letters_become_control_bytes() {
-        assert_eq!(encode_input(&[ctrl('c')], "", false, Mode::NONE, false).bytes, vec![3]);
-        assert_eq!(encode_input(&[ctrl('d')], "", false, Mode::NONE, false).bytes, vec![4]);
-        assert_eq!(encode_input(&[ctrl('z')], "", false, Mode::NONE, false).bytes, vec![26]);
+        assert_eq!(
+            encode_input(&[ctrl('c')], "", false, Mode::NONE, false).bytes,
+            vec![3]
+        );
+        assert_eq!(
+            encode_input(&[ctrl('d')], "", false, Mode::NONE, false).bytes,
+            vec![4]
+        );
+        assert_eq!(
+            encode_input(&[ctrl('z')], "", false, Mode::NONE, false).bytes,
+            vec![26]
+        );
     }
 
     #[test]
     fn ctrl_shift_c_is_copy_not_sigint() {
         let copy = Shortcut::new('c').ctrl().shift();
         assert!(is_copy_shortcut(copy));
-        assert!(encode_input(&[copy], "", false, Mode::NONE, true).bytes.is_empty());
+        assert!(encode_input(&[copy], "", false, Mode::NONE, true)
+            .bytes
+            .is_empty());
         assert_eq!(
             encode_input(&[copy], "", false, Mode::NONE, false).bytes,
             vec![0x03]
@@ -474,7 +507,10 @@ mod tests {
 
     #[test]
     fn printable_keys_are_not_double_sent() {
-        assert_eq!(encode_input(&[plain_char('a')], "a", false, Mode::NONE, false).bytes, b"a");
+        assert_eq!(
+            encode_input(&[plain_char('a')], "a", false, Mode::NONE, false).bytes,
+            b"a"
+        );
     }
 
     #[test]
@@ -504,8 +540,7 @@ mod tests {
     fn sgr_mouse_encoding_is_one_based() {
         let bytes = encode_mouse(MouseEvent::Press(MouseButton::Primary), 4, 9, true).unwrap();
         assert_eq!(String::from_utf8(bytes).unwrap(), "\x1b[<0;5;10M");
-        let release =
-            encode_mouse(MouseEvent::Release(MouseButton::Primary), 4, 9, true).unwrap();
+        let release = encode_mouse(MouseEvent::Release(MouseButton::Primary), 4, 9, true).unwrap();
         assert_eq!(String::from_utf8(release).unwrap(), "\x1b[<0;5;10m");
         let wheel = encode_mouse(MouseEvent::WheelUp, 0, 0, true).unwrap();
         assert_eq!(String::from_utf8(wheel).unwrap(), "\x1b[<64;1;1M");
@@ -533,11 +568,34 @@ mod tests {
     fn ctrl_c_copies_when_selection_exists_else_sigint() {
         let ctrl_c = Shortcut::new('c').ctrl();
         assert!(is_plain_c_copy(ctrl_c));
-        assert!(encode_input(&[ctrl_c], "", false, Mode::NONE, true).bytes.is_empty());
+        assert!(encode_input(&[ctrl_c], "", false, Mode::NONE, true)
+            .bytes
+            .is_empty());
         assert_eq!(
             encode_input(&[ctrl_c], "", false, Mode::NONE, false).bytes,
             vec![3]
         );
+    }
+
+    #[test]
+    fn ctrl_tab_switches_tabs_and_shift_reverses() {
+        assert_eq!(tab_switch_step(Shortcut::new(Key::Tab).ctrl()), Some(1));
+        assert_eq!(
+            tab_switch_step(Shortcut::new(Key::Tab).ctrl().shift()),
+            Some(-1)
+        );
+        assert_eq!(tab_switch_step(named(Key::Tab)), None);
+        assert_eq!(tab_switch_step(Shortcut::new(Key::Tab).shift()), None);
+        assert_eq!(tab_switch_step(Shortcut::new(Key::Tab).alt()), None);
+    }
+
+    #[test]
+    fn only_unmodified_tab_is_taken_for_the_pty() {
+        assert!(is_plain_tab(named(Key::Tab)));
+        assert!(is_plain_tab(Shortcut::new(Key::Tab).shift()));
+        assert!(!is_plain_tab(Shortcut::new(Key::Tab).ctrl()));
+        assert!(!is_plain_tab(Shortcut::new(Key::Tab).ctrl().shift()));
+        assert!(!is_plain_tab(Shortcut::new(Key::Tab).alt()));
     }
 
     #[test]
@@ -546,7 +604,9 @@ mod tests {
             let shortcut = Shortcut::new(key).ctrl().shift();
             assert!(is_app_shortcut(shortcut), "Ctrl+Shift+{key} 应被应用拦截");
             assert!(
-                encode_input(&[shortcut], "", false, Mode::NONE, false).bytes.is_empty(),
+                encode_input(&[shortcut], "", false, Mode::NONE, false)
+                    .bytes
+                    .is_empty(),
                 "Ctrl+Shift+{key} 不应写入 PTY"
             );
         }

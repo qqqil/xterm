@@ -9,6 +9,7 @@ use std::time::Duration;
 use cpui::{App, Color, CursorIcon, Font, Key, KeyCode, Rect, Shortcut, Sizing, Ui, Window};
 use rio_vt::selection::{Selection, SelectionType};
 
+use crate::cmdwatch;
 use crate::config::{self, Connection, Settings};
 use crate::input::{self, MouseButton, MouseEvent};
 use crate::layout::{Layout, SplitDir};
@@ -30,7 +31,9 @@ struct ConnectionForm {
 
 enum Dialog {
     Connection(ConnectionForm),
-    Settings { draft: Settings },
+    Settings {
+        draft: Settings,
+    },
     Confirm {
         title: String,
         message: String,
@@ -46,6 +49,7 @@ enum Dialog {
 enum ConfirmAction {
     ClosePane(u64),
     CloseTab(u64),
+    Reconnect(u64),
     DeleteConnection(String),
     Quit,
 }
@@ -60,6 +64,7 @@ pub enum Action {
     CloseTab(u64),
     ForceCloseTab(u64),
     SplitActive(SplitDir),
+    RequestReconnect(u64),
     Reconnect(u64),
     BeginRename(u64),
     CommitRename(u64, String),
@@ -75,6 +80,16 @@ pub enum Action {
     CopyText(String),
     AutoCopy(String),
     Quit,
+}
+
+/// 标签栏上一个标签要显示的内容
+struct TabSummary {
+    short: String,
+    running: usize,
+    ssh: bool,
+    cmd_status: CommandStatus,
+    cmd_code: Option<i32>,
+    tip: String,
 }
 
 /// 一个标签：内含一棵分页布局树
@@ -118,6 +133,21 @@ pub struct Gterm {
     pane_sizes: HashMap<u64, (f32, f32)>,
     cursor_on: bool,
     scale: f32,
+    /// 主题或字号每变一次加一
+    settings_rev: u64,
+    /// 标签栏摘要：标签或会话有增删、状态变化、命令状态变化、标题/目录变化时重算
+    tab_summaries: HashMap<u64, TabSummary>,
+    summaries_stale: bool,
+    summaries_cmd_seq: u64,
+    summaries_title_seq: u64,
+    /// 每条连接的小写搜索串，与 `connections` 下标对齐
+    conn_search: Vec<String>,
+    /// 已处理到的命令结束序号
+    finished_seen: u64,
+    /// 终端区域（标签栏与状态栏之间）的尺寸，上一帧量到的
+    area_size: Option<(f32, f32)>,
+    /// 本帧的单元格度量
+    cell_metrics: Option<crate::view::CellMetrics>,
     waker: Option<cpui::Waker>,
     notifications: Option<cpui_notify::Notifications>,
     notify_unavailable: bool,
@@ -139,10 +169,12 @@ impl Gterm {
                 connections.len()
             );
         }
+        let conn_search = connections.iter().map(connection_haystack).collect();
         Self {
             settings,
             palette,
             connections,
+            conn_search,
             sessions: Vec::new(),
             tabs: Vec::new(),
             active: None,
@@ -163,6 +195,14 @@ impl Gterm {
             pane_sizes: HashMap::new(),
             cursor_on: true,
             scale: 1.0,
+            settings_rev: 0,
+            tab_summaries: HashMap::new(),
+            summaries_stale: true,
+            summaries_cmd_seq: 0,
+            summaries_title_seq: 0,
+            finished_seen: 0,
+            area_size: None,
+            cell_metrics: None,
             waker: None,
             notifications: None,
             notify_unavailable: false,
@@ -192,7 +232,8 @@ impl Gterm {
 
     /// 新建标签（内含一个本地/SSH 分页）
     fn spawn_tab(&mut self, kind: SessionKind) {
-        let session = self.new_session(kind);
+        let area = self.area_size;
+        let session = self.new_session(kind, area);
         let session_id = session.id;
         let failed = matches!(&session.status, SessionStatus::Failed(_));
         if let SessionStatus::Failed(error) = &session.status {
@@ -212,10 +253,13 @@ impl Gterm {
         self.focused_pane = None;
     }
 
-    /// 创建会话对象（不推入 sessions）
-    fn new_session(&mut self, kind: SessionKind) -> Session {
+    /// 创建会话对象（不推入 sessions）；`area` 是它将占据的区域（逻辑像素），用来定初始网格
+    fn new_session(&mut self, kind: SessionKind, area: Option<(f32, f32)>) -> Session {
         let id = self.alloc_id();
-        let (cols, rows) = (100usize, 30usize);
+        let (cols, rows) = match (area, self.cell_metrics) {
+            (Some(area), Some(cm)) => grid_size_for(area, &cm),
+            _ => FALLBACK_GRID,
+        };
         let waker = self.waker();
         match &kind {
             SessionKind::Local => Session::spawn_local(id, cols, rows, &self.settings, &waker),
@@ -280,52 +324,79 @@ impl Gterm {
         self.sessions.iter().filter(|s| s.is_running()).count()
     }
 
-    fn tab_command_summary(&self, tab_id: u64) -> (CommandStatus, Option<i32>) {
-        let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id) else {
-            return (CommandStatus::Idle, None);
-        };
-        let mut leaves = Vec::new();
-        tab.layout.leaves(&mut leaves);
-        let mut latest: Option<(u64, CommandStatus, Option<i32>)> = None;
-        let mut any_working = false;
-
-        for leaf in leaves {
-            if let Some(session) = self.sessions.iter().find(|s| s.id == leaf) {
-                let (status, code, seq) = session.command_snapshot();
-                if status == CommandStatus::Working {
-                    any_working = true;
-                }
-                if status != CommandStatus::Idle && latest.map(|l| seq > l.0).unwrap_or(true) {
-                    latest = Some((seq, status, code));
-                }
-            }
-        }
-
-        if any_working {
-            return (CommandStatus::Working, None);
-        }
-        match latest {
-            Some((_, status, code)) => (status, code),
-            None => (CommandStatus::Idle, None),
-        }
-    }
-
-    fn tab_is_ssh(&self, tab_id: u64) -> bool {
-        let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id) else {
-            return false;
-        };
-        tab.first_pane()
-            .and_then(|pane| self.sessions.iter().find(|s| s.id == pane))
-            .is_some_and(|s| matches!(s.kind, SessionKind::Ssh(_)))
-    }
-
     fn connection_running(&self, connection_id: &str) -> bool {
         self.sessions.iter().any(|s| {
             matches!(&s.kind, SessionKind::Ssh(c) if c.id == connection_id) && s.is_running()
         })
     }
 
+    /// 标签栏要显示的东西：标题、运行数、是否 SSH、命令圆点与提示。内容没变就不重算。
+    fn refresh_tab_summaries(&mut self) {
+        let cmd_seq = cmdwatch::current_seq();
+        let title_seq = crate::session::title_seq();
+        if !self.summaries_stale
+            && cmd_seq == self.summaries_cmd_seq
+            && title_seq == self.summaries_title_seq
+        {
+            return;
+        }
+        self.summaries_stale = false;
+        self.summaries_cmd_seq = cmd_seq;
+        self.summaries_title_seq = title_seq;
+        self.tab_summaries.clear();
+        for tab in &self.tabs {
+            let mut leaves = Vec::new();
+            tab.layout.leaves(&mut leaves);
+            let mut snapshots = Vec::with_capacity(leaves.len());
+            let mut running = 0;
+            for leaf in &leaves {
+                if let Some(session) = self.sessions.iter().find(|s| s.id == *leaf) {
+                    if session.is_running() {
+                        running += 1;
+                    }
+                    snapshots.push(session.command_snapshot());
+                }
+            }
+            let (cmd_status, cmd_code) = summarize_commands(&snapshots);
+            let lead = tab
+                .first_pane()
+                .and_then(|pane| self.sessions.iter().find(|s| s.id == pane));
+            let full = match tab.custom_title.as_ref().filter(|t| !t.trim().is_empty()) {
+                Some(title) => title.clone(),
+                None => lead
+                    .map(Session::title)
+                    .unwrap_or_else(|| "终端".to_owned()),
+            };
+            let ssh = lead.is_some_and(|s| matches!(s.kind, SessionKind::Ssh(_)));
+            let tip = format!(
+                "{full}\n{} · {}\n双击重命名 · 中键关闭标签",
+                if ssh { "SSH" } else { "本地" },
+                command_tip(cmd_status, cmd_code)
+            );
+            self.tab_summaries.insert(
+                tab.id,
+                TabSummary {
+                    short: short_title(&full),
+                    running,
+                    ssh,
+                    cmd_status,
+                    cmd_code,
+                    tip,
+                },
+            );
+        }
+    }
+
+    fn rebuild_conn_search(&mut self) {
+        self.conn_search = self.connections.iter().map(connection_haystack).collect();
+    }
+
     fn flush_command_notifications(&mut self) {
+        let seq = cmdwatch::finished_seq();
+        if seq == self.finished_seen {
+            return;
+        }
+        self.finished_seen = seq;
         let enabled = self.settings.notify_command;
         let min_ms = (self.settings.notify_min_duration as u64).saturating_mul(1000);
         let mut notes = Vec::new();
@@ -355,7 +426,8 @@ impl Gterm {
         if let Some(notifications) = self.notifications.as_ref() {
             for (session_id, title, body) in notes {
                 let notification = cpui_notify::Notification::new(title).body(body);
-                if let Err(error) = notifications.send(format!("session-{session_id}"), notification)
+                if let Err(error) =
+                    notifications.send(format!("session-{session_id}"), notification)
                 {
                     eprintln!("[gterm] 发送系统通知失败: {error}");
                 }
@@ -515,21 +587,29 @@ impl Gterm {
             return;
         };
         let kind = self.sessions[session_index].kind.clone();
-        let session = self.new_session(kind);
+        let (w, h) = self
+            .pane_sizes
+            .get(&target)
+            .copied()
+            .unwrap_or((800.0, 600.0));
+        let (half, area) = match dir {
+            SplitDir::LeftRight => {
+                let half = ((w - 5.0) * 0.5).max(80.0);
+                (half, (half, h))
+            }
+            SplitDir::TopBottom => {
+                let half = ((h - 5.0) * 0.5).max(80.0);
+                (half, (w, half))
+            }
+        };
+        let session = self.new_session(kind, Some(area));
         let new_id = session.id;
         if let SessionStatus::Failed(error) = &session.status {
             self.pending_toast = Some(format!("启动失败: {error}"));
         }
         self.sessions.push(session);
 
-        let (w, h) = self.pane_sizes.get(&target).copied().unwrap_or((800.0, 600.0));
-        let half = match dir {
-            SplitDir::LeftRight => ((w - 5.0) * 0.5).max(80.0),
-            SplitDir::TopBottom => ((h - 5.0) * 0.5).max(80.0),
-        };
-        let inserted = self.tabs[tab_index]
-            .layout
-            .split(target, new_id, dir, half);
+        let inserted = self.tabs[tab_index].layout.split(target, new_id, dir, half);
         if !inserted {
             // 理论上不会发生；回滚会话
             if let Some(index) = self.session_index(new_id) {
@@ -590,14 +670,26 @@ impl Gterm {
                 }
                 Action::ForceCloseTab(tab_id) => self.close_tab(tab_id),
                 Action::SplitActive(dir) => self.split_active(dir),
+                Action::RequestReconnect(id) => {
+                    let running = self
+                        .session_index(id)
+                        .map(|i| self.sessions[i].is_running())
+                        .unwrap_or(false);
+                    if running {
+                        self.dialog = Some(Dialog::Confirm {
+                            title: "重新连接".to_owned(),
+                            message: "该分页仍在运行，重新连接会终止当前进程，确定吗？".to_owned(),
+                            action: ConfirmAction::Reconnect(id),
+                        });
+                    } else {
+                        self.reconnect(id);
+                    }
+                }
                 Action::Reconnect(id) => self.reconnect(id),
                 Action::BeginRename(tab_id) => {
                     if self.tab_index(tab_id).is_some() {
                         let value = self.tab_title(tab_id);
-                        self.dialog = Some(Dialog::Rename {
-                            id: tab_id,
-                            value,
-                        });
+                        self.dialog = Some(Dialog::Rename { id: tab_id, value });
                     }
                 }
                 Action::CommitRename(tab_id, value) => {
@@ -646,6 +738,7 @@ impl Gterm {
                 }
                 Action::CommitDeleteConnection(id) => {
                     self.connections.retain(|c| c.id != id);
+                    self.rebuild_conn_search();
                     match config::save_connections(&self.connections) {
                         Ok(()) => self.pending_toast = Some("连接已删除".to_owned()),
                         Err(error) => self.pending_toast = Some(error),
@@ -659,6 +752,7 @@ impl Gterm {
                 Action::SaveSettings(settings) => {
                     let font_changed = settings.font_path != self.settings.font_path;
                     self.settings = settings;
+                    self.settings_rev += 1;
                     self.palette = theme::palette(&self.settings.theme);
                     match config::save_settings(&self.settings) {
                         Ok(()) => {
@@ -674,6 +768,7 @@ impl Gterm {
                 Action::ToggleSidebar => self.sidebar_open = !self.sidebar_open,
                 Action::Zoom(delta) => {
                     self.settings.zoom(delta);
+                    self.settings_rev += 1;
                     let _ = config::save_settings(&self.settings);
                 }
                 Action::CopyText(text) => {
@@ -702,6 +797,7 @@ impl Gterm {
             Some(index) => self.connections[index] = connection,
             None => self.connections.push(connection),
         }
+        self.rebuild_conn_search();
         self.connections.clone()
     }
 
@@ -717,12 +813,21 @@ impl Gterm {
             for ev in self.sessions[idx].take_term_events() {
                 match ev {
                     PendingTermEvent::CopyText(text) => {
-                        ui.copy_text(text);
+                        if osc52_write_allowed(&self.settings, &text) {
+                            ui.copy_text(text);
+                        } else if text.len() > OSC52_MAX_BYTES {
+                            self.pending_toast = Some(format!(
+                                "OSC 52 内容超过 {} KiB，已忽略",
+                                OSC52_MAX_BYTES / 1024
+                            ));
+                        }
                     }
                     PendingTermEvent::LoadClipboard(formatter) => {
-                        let text = ui.clipboard_text().unwrap_or_default();
-                        let reply = formatter(&text);
-                        self.sessions[idx].write(reply.as_bytes());
+                        if self.settings.osc52_read {
+                            let text = ui.clipboard_text().unwrap_or_default();
+                            let reply = formatter(&text);
+                            self.sessions[idx].write(reply.as_bytes());
+                        }
                     }
                     PendingTermEvent::ColorRequest(index, formatter) => {
                         let color = match index {
@@ -738,11 +843,8 @@ impl Gterm {
                         self.sessions[idx].write(reply.as_bytes());
                     }
                     PendingTermEvent::TextAreaSizeRequest(formatter) => {
-                        let cm = crate::view::measure(
-                            ui.font_system(),
-                            Font::mono(font_size),
-                            scale,
-                        );
+                        let cm =
+                            crate::view::measure(ui.font_system(), Font::mono(font_size), scale);
                         let s = &self.sessions[idx];
                         let ws = WindowSize {
                             rows: s.rows as u16,
@@ -778,6 +880,11 @@ impl Gterm {
                 actions.push(Action::ClosePane(pane));
             }
         }
+        if ui.shortcut_pressed(Shortcut::command('r').shift()) {
+            if let Some(pane) = self.active_pane_id() {
+                actions.push(Action::RequestReconnect(pane));
+            }
+        }
         if ui.shortcut_pressed(Shortcut::command('d').shift()) {
             actions.push(Action::SplitActive(SplitDir::LeftRight));
         }
@@ -792,12 +899,6 @@ impl Gterm {
         }
         if ui.shortcut_pressed(Shortcut::command('b').shift()) {
             actions.push(Action::ToggleSidebar);
-        }
-        if ui.shortcut_pressed(Shortcut::new(Key::Tab).ctrl()) {
-            actions.push(Action::Activate(self.neighbor_tab(1)));
-        }
-        if ui.shortcut_pressed(Shortcut::new(Key::Tab).ctrl().shift()) {
-            actions.push(Action::Activate(self.neighbor_tab(-1)));
         }
         if ui.shortcut_pressed(Shortcut::command('='))
             || ui.shortcut_pressed(Shortcut::command('=').shift())
@@ -829,33 +930,19 @@ impl Gterm {
                     for tab in &self.tabs {
                         let id = tab.id;
                         let active = self.active == Some(id);
-                        let running = self.tab_running_count(id) > 0;
-                        let ssh = self.tab_is_ssh(id);
-                        let full = self.tab_title(id);
-                        let title = short_title(&full);
-                        let (cmd_status, cmd_code) = self.tab_command_summary(id);
-                        let (dot_color, cmd_tip) = match (cmd_status, cmd_code) {
-                            (CommandStatus::Working, _) => {
-                                (Color::hex(0xfacc15), "命令正在运行".to_owned())
-                            }
-                            (CommandStatus::Done, _) => {
-                                (Color::hex(0x30d158), "命令已完成".to_owned())
-                            }
-                            (CommandStatus::Error, Some(code)) => (
-                                Color::hex(0xff453a),
-                                format!("命令执行失败（退出码 {code}）"),
-                            ),
-                            (CommandStatus::Error, None) => {
-                                (Color::hex(0xff453a), "命令出错".to_owned())
-                            }
-                            (CommandStatus::Idle, _) => {
-                                (self.palette.chrome_dim.alpha(0.45), "终端就绪".to_owned())
-                            }
+                        let Some(summary) = self.tab_summaries.get(&id) else {
+                            continue;
                         };
-                        let tip = format!(
-                            "{full}\n{} · {cmd_tip}\n双击重命名 · 中键关闭标签",
-                            if ssh { "SSH" } else { "本地" }
-                        );
+                        let running = summary.running > 0;
+                        let ssh = summary.ssh;
+                        let title = summary.short.clone();
+                        let tip = summary.tip.clone();
+                        let dot_color = match (summary.cmd_status, summary.cmd_code) {
+                            (CommandStatus::Working, _) => Color::hex(0xfacc15),
+                            (CommandStatus::Done, _) => Color::hex(0x30d158),
+                            (CommandStatus::Error, _) => Color::hex(0xff453a),
+                            (CommandStatus::Idle, _) => self.palette.chrome_dim.alpha(0.45),
+                        };
                         let base_theme = ui.theme();
                         let ssh_color = self.palette.ansi[13];
                         let tab_theme = if ssh {
@@ -957,12 +1044,12 @@ impl Gterm {
                             .text_sm()
                             .muted();
                     }
-                    for connection in &self.connections {
-                        let haystack = format!(
-                            "{} {} {} {}",
-                            connection.name, connection.host, connection.user, connection.port
-                        )
-                        .to_lowercase();
+                    for (index, connection) in self.connections.iter().enumerate() {
+                        let haystack = self
+                            .conn_search
+                            .get(index)
+                            .map(String::as_str)
+                            .unwrap_or_default();
                         if !query.is_empty() && !haystack.contains(&query) {
                             continue;
                         }
@@ -1040,6 +1127,7 @@ impl Gterm {
         }
         let single_pane = layout.leaf_count() == 1;
 
+        let area_rect;
         {
             let mut ctx = PaneCtx {
                 sessions: &mut self.sessions,
@@ -1053,8 +1141,15 @@ impl Gterm {
                 pane_sizes: &mut self.pane_sizes,
                 single_pane,
                 any_focused: false,
+                dialog_open: self.dialog.is_some(),
+                cursor_on: self.cursor_on,
+                settings_rev: self.settings_rev,
             };
-            render_layout(ui, &mut layout, &mut ctx);
+            // 包一层容器只是为了量终端区域：分页可能是"进程已退出"面板，不能用分页自己的矩形推算
+            let (_, response) = ui.column().fill().children_with_response(|ui| {
+                render_layout(ui, &mut layout, &mut ctx);
+            });
+            area_rect = response.rect();
             if !ctx.any_focused {
                 *ctx.focused_pane = None;
             }
@@ -1062,6 +1157,19 @@ impl Gterm {
 
         self.tabs[tab_index].layout = layout;
         self.tabs[tab_index].active_pane = active_pane;
+        let size = (area_rect.w, area_rect.h);
+        if size.0 > 0.0 && size.1 > 0.0 {
+            if let Some(prev) = self.area_size.filter(|p| p.0 > 0.0 && p.1 > 0.0) {
+                let (fx, fy) = (size.0 / prev.0, size.1 / prev.1);
+                if (fx - 1.0).abs() > 0.005 || (fy - 1.0).abs() > 0.005 {
+                    // 区域尺寸变了（窗口缩放、侧栏开关）：各标签的切分按比例跟着变
+                    for tab in &mut self.tabs {
+                        tab.layout.rescale(fx, fy);
+                    }
+                }
+            }
+            self.area_size = Some(size);
+        }
     }
 
     fn status_bar(&self, ui: &mut Ui<'_>, actions: &mut Vec<Action>) {
@@ -1111,7 +1219,13 @@ impl Gterm {
                 ui.text(format!("字号 {:.0}", self.settings.font_size))
                     .text_sm()
                     .muted();
-                if ui.button("A−").small().ghost().tooltip("缩小字号 (Ctrl+-)").clicked() {
+                if ui
+                    .button("A−")
+                    .small()
+                    .ghost()
+                    .tooltip("缩小字号 (Ctrl+-)")
+                    .clicked()
+                {
                     actions.push(Action::Zoom(-1.0));
                 }
                 if ui
@@ -1124,7 +1238,11 @@ impl Gterm {
                     actions.push(Action::Zoom(1.0));
                 }
                 if ui
-                    .button(if self.sidebar_open { "收起侧栏" } else { "展开侧栏" })
+                    .button(if self.sidebar_open {
+                        "收起侧栏"
+                    } else {
+                        "展开侧栏"
+                    })
                     .small()
                     .ghost()
                     .clicked()
@@ -1281,6 +1399,11 @@ impl Gterm {
                         ui.field("通知最短时长（秒）").children(|ui| {
                             ui.number_input(&mut draft.notify_min_duration, 0..=3600);
                         });
+                        ui.checkbox(&mut draft.osc52_write, "允许程序写入剪贴板（OSC 52）");
+                        ui.checkbox(
+                            &mut draft.osc52_read,
+                            "允许程序读取剪贴板（OSC 52，默认关闭）",
+                        );
                         ui.text("标签圆点：黄=运行中，绿=完成，红=出错；短于最短时长的命令不通知（0 表示都通知）。")
                             .text_sm()
                             .muted();
@@ -1336,9 +1459,8 @@ impl Gterm {
                     actions.push(match action {
                         ConfirmAction::ClosePane(id) => Action::ForceClosePane(id),
                         ConfirmAction::CloseTab(id) => Action::ForceCloseTab(id),
-                        ConfirmAction::DeleteConnection(id) => {
-                            Action::CommitDeleteConnection(id)
-                        }
+                        ConfirmAction::DeleteConnection(id) => Action::CommitDeleteConnection(id),
+                        ConfirmAction::Reconnect(id) => Action::Reconnect(id),
                         ConfirmAction::Quit => Action::Quit,
                     });
                     close = true;
@@ -1390,6 +1512,84 @@ impl Gterm {
 
 /* ---------------------------- 分页渲染 ---------------------------- */
 
+/// 一次指针事件之后，选区拖拽与滚动条拖拽是否还应保持。
+///
+/// 松开必须清掉两者；按键状态丢失（既没按下也没松开，例如在窗口外松开且没收到事件）也要清掉，
+/// 否则滚动条会一直跟着鼠标走。
+fn drag_flags_after(
+    pressed: bool,
+    down: bool,
+    released: bool,
+    selecting: bool,
+    scrollbar_drag: bool,
+) -> (bool, bool) {
+    if released || (!pressed && !down) {
+        (false, false)
+    } else {
+        (selecting, scrollbar_drag)
+    }
+}
+
+/// 标签栏圆点的提示文字
+fn command_tip(status: CommandStatus, code: Option<i32>) -> String {
+    match (status, code) {
+        (CommandStatus::Working, _) => "命令正在运行".to_owned(),
+        (CommandStatus::Done, _) => "命令已完成".to_owned(),
+        (CommandStatus::Error, Some(code)) => format!("命令执行失败（退出码 {code}）"),
+        (CommandStatus::Error, None) => "命令出错".to_owned(),
+        (CommandStatus::Idle, _) => "终端就绪".to_owned(),
+    }
+}
+
+/// 一个标签内各分页的命令状态 → 标签圆点：任何分页在运行就是运行中，否则取序号最新的那次结果
+fn summarize_commands(
+    snapshots: &[(CommandStatus, Option<i32>, u64)],
+) -> (CommandStatus, Option<i32>) {
+    let mut latest: Option<(u64, CommandStatus, Option<i32>)> = None;
+    let mut any_working = false;
+    for &(status, code, seq) in snapshots {
+        if status == CommandStatus::Working {
+            any_working = true;
+        }
+        if status != CommandStatus::Idle && latest.map(|l| seq > l.0).unwrap_or(true) {
+            latest = Some((seq, status, code));
+        }
+    }
+    if any_working {
+        return (CommandStatus::Working, None);
+    }
+    match latest {
+        Some((_, status, code)) => (status, code),
+        None => (CommandStatus::Idle, None),
+    }
+}
+
+fn connection_haystack(connection: &Connection) -> String {
+    format!(
+        "{} {} {} {}",
+        connection.name, connection.host, connection.user, connection.port
+    )
+    .to_lowercase()
+}
+
+/// OSC 52 写入剪贴板的大小上限
+const OSC52_MAX_BYTES: usize = 1 << 20;
+
+/// OSC 52 写入是否放行：开关打开且不超过上限
+fn osc52_write_allowed(settings: &Settings, text: &str) -> bool {
+    settings.osc52_write && text.len() <= OSC52_MAX_BYTES
+}
+
+/// 复制快捷键是否由终端分页处理：弹窗打开时让给输入框，不抢。
+fn handles_copy_shortcut(
+    dialog_open: bool,
+    area_focused: bool,
+    is_active_pane: bool,
+    copy_key_pressed: bool,
+) -> bool {
+    !dialog_open && copy_key_pressed && (area_focused || is_active_pane)
+}
+
 struct PaneCtx<'a> {
     sessions: &'a mut Vec<Session>,
     settings: &'a Settings,
@@ -1402,6 +1602,9 @@ struct PaneCtx<'a> {
     pane_sizes: &'a mut HashMap<u64, (f32, f32)>,
     single_pane: bool,
     any_focused: bool,
+    dialog_open: bool,
+    cursor_on: bool,
+    settings_rev: u64,
 }
 
 fn render_layout(ui: &mut Ui<'_>, node: &mut Layout, ctx: &mut PaneCtx<'_>) {
@@ -1436,7 +1639,11 @@ fn render_pane(ui: &mut Ui<'_>, session_id: u64, ctx: &mut PaneCtx<'_>) {
             SessionStatus::Failed(error) => ("启动失败".to_owned(), error.clone()),
             SessionStatus::Running => (String::new(), String::new()),
         };
-        let close_label = if ctx.single_pane { "关闭标签" } else { "关闭分页" };
+        let close_label = if ctx.single_pane {
+            "关闭标签"
+        } else {
+            "关闭分页"
+        };
         let mut reconnect = false;
         let mut close = false;
         let palette = ctx.palette;
@@ -1478,8 +1685,21 @@ fn render_pane(ui: &mut Ui<'_>, session_id: u64, ctx: &mut PaneCtx<'_>) {
     let mut auto_copy_out: Option<String> = None;
     let session = &mut ctx.sessions[index];
 
+    // 内容没变就不重绘：cpui 的 custom_area 只在 revision、位置变化或别处重画到这里时才重画。
+    // revision 取自本帧处理输入之前；处理中若又变了，touch()/request_repaint 会补一帧。
+    let revision = crate::view::PaneRevision {
+        content: session.paint_revision(),
+        cursor_on: ctx.cursor_on,
+        preedit: session.view.preedit_rev,
+        settings: ctx.settings_rev,
+        scale_bits: ctx.scale.to_bits(),
+        fonts: ui.font_system().revision(),
+    }
+    .value();
+
     let area = ui
         .custom_area(session_id as u32, Sizing::FILL, Sizing::FILL)
+        .revision(revision)
         .opaque()
         .ime()
         .track_pointer()
@@ -1511,15 +1731,27 @@ fn render_pane(ui: &mut Ui<'_>, session_id: u64, ctx: &mut PaneCtx<'_>) {
     }
 
     let snap = session.with_term(crate::view::snapshot);
-    let has_sel = session.selection_text().is_some_and(|t| !t.is_empty());
+    // 只有真的按了复制键的那一帧才物化选区文本；平时只问「有没有选区」
+    let any_copy_key = ui
+        .input()
+        .shortcuts
+        .iter()
+        .any(|s| input::is_copy_shortcut(*s) || input::is_plain_c_copy(*s));
+    let has_sel = any_copy_key && session.selection_text().is_some_and(|t| !t.is_empty());
+    let has_range = session.has_selection_range();
 
     // ---- IME / 键盘 ----
-    let ime_data = ui
-        .ime_on(&area)
-        .map(|ime| (ime.text().to_owned(), ime.pasted(), ime.preedit().to_owned()));
-    if let Some((text, pasted, preedit)) = ime_data {
-        let shortcuts = ui.input().shortcuts.clone();
-        let enc = input::encode_input(&shortcuts, &text, pasted, snap.mode, has_sel);
+    let encoded = ui.ime_on(&area).map(|ime| {
+        let enc = input::encode_input(
+            &ui.input().shortcuts,
+            ime.text(),
+            ime.pasted(),
+            snap.mode,
+            has_sel,
+        );
+        (enc, ime.preedit().to_owned())
+    });
+    if let Some((enc, preedit)) = encoded {
         if !enc.bytes.is_empty() {
             session.write(&enc.bytes);
         }
@@ -1536,14 +1768,14 @@ fn render_pane(ui: &mut Ui<'_>, session_id: u64, ctx: &mut PaneCtx<'_>) {
         };
         if session.preedit != new_preedit {
             if new_preedit.is_some() {
-                session
-                    .counters
-                    .ime_preedit
-                    .fetch_add(1, Ordering::Relaxed);
+                session.counters.ime_preedit.fetch_add(1, Ordering::Relaxed);
             }
             session.preedit = new_preedit;
+            session.view.preedit_rev += 1;
+            // revision 在处理输入之前算好，这里变了要补一帧才会重绘
+            ui.request_repaint();
         }
-        for shortcut in &shortcuts {
+        for shortcut in &ui.input().shortcuts {
             if input::is_scroll_shortcut(*shortcut) {
                 match shortcut.key {
                     KeyCode::Named(Key::PageUp) => session.scroll(rows as i32),
@@ -1554,7 +1786,7 @@ fn render_pane(ui: &mut Ui<'_>, session_id: u64, ctx: &mut PaneCtx<'_>) {
                 }
             }
         }
-        let cursor_row = snap.cursor.row.0.max(0) as f32;
+        let cursor_row = cursor_screen_row(snap.cursor.row.0, snap.offset, rows) as f32;
         let cursor_col = snap.cursor.col.0 as f32;
         ui.set_ime_caret(
             &area,
@@ -1565,16 +1797,20 @@ fn render_pane(ui: &mut Ui<'_>, session_id: u64, ctx: &mut PaneCtx<'_>) {
                 cm.row_h,
             ),
         );
+    } else if session.preedit.take().is_some() {
+        // 焦点离开分页：组字串不该留在屏幕上
+        session.view.preedit_rev += 1;
+        ui.request_repaint();
     }
 
-    // 复制快捷键不依赖 IME 焦点：选完文字后点过工具栏/标签栏也能复制当前活动分页的选区
-    if (area.focused() || *ctx.active_pane == Some(session_id))
-        && ui
-            .input()
-            .shortcuts
-            .iter()
-            .any(|s| input::is_copy_shortcut(*s) || (has_sel && input::is_plain_c_copy(*s)))
-    {
+    // 复制快捷键不依赖 IME 焦点：选完文字后点过工具栏/标签栏也能复制当前活动分页的选区；
+    // 弹窗打开时让给输入框，不抢。
+    if handles_copy_shortcut(
+        ctx.dialog_open,
+        area.focused(),
+        *ctx.active_pane == Some(session_id),
+        any_copy_key,
+    ) {
         if let Some(text) = session.selection_text().filter(|t| !t.is_empty()) {
             copy_out = Some(text);
         }
@@ -1660,8 +1896,9 @@ fn render_pane(ui: &mut Ui<'_>, session_id: u64, ctx: &mut PaneCtx<'_>) {
             } else if primary_pressed && inside && area.hovered() {
                 session.view.scrollbar_drag = false;
                 if shift {
-                    if let Some(mut selection) =
-                        session.with_term(|t| t.selection.clone()).filter(|s| s.ty == SelectionType::Simple)
+                    if let Some(mut selection) = session
+                        .with_term(|t| t.selection.clone())
+                        .filter(|s| s.ty == SelectionType::Simple)
                     {
                         selection.update(point, side);
                         session.set_selection(Some(selection));
@@ -1677,7 +1914,11 @@ fn render_pane(ui: &mut Ui<'_>, session_id: u64, ctx: &mut PaneCtx<'_>) {
                     let now = std::time::Instant::now();
                     let count = match (session.view.last_click_at, session.view.last_click_count) {
                         (Some(at), n) if now.duration_since(at) <= Duration::from_millis(450) => {
-                            if n >= 3 { 1 } else { n + 1 }
+                            if n >= 3 {
+                                1
+                            } else {
+                                n + 1
+                            }
                         }
                         _ => 1,
                     };
@@ -1702,31 +1943,6 @@ fn render_pane(ui: &mut Ui<'_>, session_id: u64, ctx: &mut PaneCtx<'_>) {
             session.view.hover_cell = None;
         }
 
-        if primary_released {
-            let was_selecting = session.view.selecting;
-            session.view.selecting = false;
-            let has_range = session.with_term(|t| {
-                t.selection
-                    .as_ref()
-                    .and_then(|s| s.to_range(t))
-                    .is_some()
-            });
-            if !has_range {
-                session.set_selection(None);
-            }
-            if was_selecting
-                && !session.view.scrollbar_drag
-                && settings.auto_copy_on_select
-            {
-                if let Some(text) = session.selection_text().filter(|t| !t.is_empty()) {
-                    session.view.copied_at = Some(std::time::Instant::now());
-                    session.view.copied_text = Some(text.clone());
-                    auto_copy_out = Some(text);
-                }
-            }
-            session.view.scrollbar_drag = false;
-        }
-
         if scroll_clip && inside && area.hovered() {
             let wheel_up = -wheel;
             if reporting && !shift {
@@ -1748,6 +1964,34 @@ fn render_pane(ui: &mut Ui<'_>, session_id: u64, ctx: &mut PaneCtx<'_>) {
             }
         }
     }
+
+    // 松开或按键状态丢失时收尾。必须放在指针判断之外：在窗口外松开时没有指针位置，
+    // 拖拽状态也要清掉，否则滚动条会一直跟着鼠标走。
+    let (next_selecting, next_scrollbar) = drag_flags_after(
+        primary_pressed,
+        primary_down,
+        primary_released,
+        session.view.selecting,
+        session.view.scrollbar_drag,
+    );
+    if primary_released {
+        let was_selecting = session.view.selecting;
+        let was_scrollbar = session.view.scrollbar_drag;
+        let has_range =
+            session.with_term(|t| t.selection.as_ref().and_then(|s| s.to_range(t)).is_some());
+        if !has_range {
+            session.set_selection(None);
+        }
+        if was_selecting && !was_scrollbar && settings.auto_copy_on_select {
+            if let Some(text) = session.selection_text().filter(|t| !t.is_empty()) {
+                session.view.copied_at = Some(std::time::Instant::now());
+                session.view.copied_text = Some(text.clone());
+                auto_copy_out = Some(text);
+            }
+        }
+    }
+    session.view.selecting = next_selecting;
+    session.view.scrollbar_drag = next_scrollbar;
 
     if session.view.scrollbar_drag {
         if let (Some(pos), Some(track)) = (pointer, scrollbar) {
@@ -1804,7 +2048,7 @@ fn render_pane(ui: &mut Ui<'_>, session_id: u64, ctx: &mut PaneCtx<'_>) {
                 let b1 = ui
                     .menu_item("复制")
                     .shortcut(Shortcut::command('c').shift())
-                    .disabled(!has_sel)
+                    .disabled(!has_range)
                     .clicked();
                 let b2 = ui
                     .menu_item("粘贴")
@@ -1812,10 +2056,7 @@ fn render_pane(ui: &mut Ui<'_>, session_id: u64, ctx: &mut PaneCtx<'_>) {
                     .clicked();
                 ui.menu_separator();
                 let b3 = ui.menu_item("全选").clicked();
-                let b4 = ui
-                    .menu_item("清除选区")
-                    .disabled(!has_sel)
-                    .clicked();
+                let b4 = ui.menu_item("清除选区").disabled(!has_range).clicked();
                 if b1 {
                     return Some(MenuPick::Copy);
                 }
@@ -1884,7 +2125,8 @@ fn render_pane(ui: &mut Ui<'_>, session_id: u64, ctx: &mut PaneCtx<'_>) {
                     t.grid.last_column(),
                 )
             });
-            let mut sel = Selection::new(SelectionType::Lines, Pos::new(top, Column(0)), Side::Left);
+            let mut sel =
+                Selection::new(SelectionType::Lines, Pos::new(top, Column(0)), Side::Left);
             sel.update(Pos::new(bottom, last), Side::Right);
             session.set_selection(Some(sel));
         }
@@ -1905,6 +2147,9 @@ impl App for Gterm {
     fn ui(&mut self, ui: &mut Ui<'_>) {
         let waker = ui.waker();
         self.waker = Some(waker.clone());
+        for session in &self.sessions {
+            session.frame_started();
+        }
         if self.notifications.is_none() && !self.notify_unavailable {
             match cpui_notify::Notifications::new("gterm", waker.clone()) {
                 Ok(notifications) => self.notifications = Some(notifications),
@@ -1915,6 +2160,11 @@ impl App for Gterm {
             }
         }
         self.scale = ui.scale_factor();
+        self.cell_metrics = Some(crate::view::measure(
+            ui.font_system(),
+            Font::mono(self.settings.font_size),
+            self.scale,
+        ));
         ui.set_theme(theme::chrome_theme(&self.palette));
 
         if !self.initialized {
@@ -1931,13 +2181,39 @@ impl App for Gterm {
             }
         }
 
-        // Tab 在 cpui 里默认用于切换焦点；终端聚焦时在框架遍历前取走它，写入 PTY。
-        if self.dialog.is_none() && ui.take_key(Key::Tab) {
-            if let Some(pane_id) = self.focused_pane {
-                let shift = ui.input().shift;
-                if let Some(index) = self.session_index(pane_id) {
-                    if self.sessions[index].is_running() {
-                        self.sessions[index].write(if shift { b"\x1b[Z" } else { b"\t" });
+        // Tab 在 cpui 里默认用于切换焦点。终端聚焦时取走无修饰键的 Tab 写进 PTY；
+        // 带 Ctrl 的 Tab 用来切标签，但同样要从 keys 里取走，否则 cpui 会遍历焦点
+        // （切到"进程已退出"的分页时焦点会落到界面按钮上）。take_key 会连带删掉 Tab 快捷键，
+        // 所以切标签要在这里先决定。
+        let mut actions = Vec::new();
+        if self.dialog.is_none() {
+            let tab_shortcuts: Vec<Shortcut> = ui
+                .input()
+                .shortcuts
+                .iter()
+                .copied()
+                .filter(|s| s.key == KeyCode::Named(Key::Tab))
+                .collect();
+            if !tab_shortcuts.is_empty() {
+                let plain_tab = tab_shortcuts.iter().any(|s| input::is_plain_tab(*s));
+                if plain_tab && self.focused_pane.is_none() {
+                    // 焦点不在终端（侧栏搜索框等）：交给 cpui 遍历焦点
+                } else {
+                    ui.take_key(Key::Tab);
+                    if plain_tab {
+                        let shift = ui.input().shift;
+                        if let Some(index) = self.focused_pane.and_then(|id| self.session_index(id))
+                        {
+                            if self.sessions[index].is_running() {
+                                self.sessions[index].write(if shift { b"\x1b[Z" } else { b"\t" });
+                            }
+                        }
+                    } else {
+                        for shortcut in &tab_shortcuts {
+                            if let Some(step) = input::tab_switch_step(*shortcut) {
+                                actions.push(Action::Activate(self.neighbor_tab(step)));
+                            }
+                        }
                     }
                 }
             }
@@ -1949,6 +2225,8 @@ impl App for Gterm {
             for session in &mut self.sessions {
                 session.poll();
             }
+            // 进程退出、目录与标题变化都只在这里看得见
+            self.summaries_stale = true;
         }
 
         // 系统通知点击：聚焦窗口并切回对应会话所在的标签与分页
@@ -1979,16 +2257,15 @@ impl App for Gterm {
         if self.settings.cursor_blink && running {
             let half = 1.0f64 / 1.6;
             let phase = (now / half) as u64;
-            self.cursor_on = phase % 2 == 0;
+            self.cursor_on = phase.is_multiple_of(2);
             let next = (phase as f64 + 1.0) * half;
-            ui.request_repaint_after(Duration::from_secs_f64(
-                (next - now).clamp(0.02, half),
-            ));
+            ui.request_repaint_after(Duration::from_secs_f64((next - now).clamp(0.02, half)));
         } else {
             self.cursor_on = true;
         }
 
-        let mut actions = self.handle_shortcuts(ui);
+        actions.extend(self.handle_shortcuts(ui));
+        self.refresh_tab_summaries();
 
         ui.column().fill().children(|ui| {
             if self.sidebar_open {
@@ -2020,6 +2297,9 @@ impl App for Gterm {
 
         self.dialogs(ui, &mut actions);
         let acted = self.apply_actions(ui, actions);
+        if acted {
+            self.summaries_stale = true;
+        }
         if let Some(message) = self.pending_toast.take() {
             ui.toast(message);
         }
@@ -2069,9 +2349,8 @@ impl App for Gterm {
 
 impl Drop for Gterm {
     fn drop(&mut self) {
-        for session in &mut self.sessions {
-            session.close();
-        }
+        // 退出路径要同步收尾：close() 的后台线程会随进程一起消失
+        Session::close_all(&mut self.sessions);
     }
 }
 
@@ -2080,7 +2359,7 @@ fn format_command_duration(duration_ms: u64) -> String {
     if secs < 60.0 {
         return format!("{secs:.1} 秒");
     }
-    let mins = (duration_ms / 60_000) as u64;
+    let mins = duration_ms / 60_000;
     let rest = ((duration_ms % 60_000) as f64 / 1000.0).round() as u64;
     if rest > 0 {
         format!("{mins} 分 {rest} 秒")
@@ -2089,10 +2368,179 @@ fn format_command_duration(duration_ms: u64) -> String {
     }
 }
 
-fn short_title(title: &str) -> String {
-    let mut out: String = title.chars().take(18).collect();
-    if title.chars().count() > 18 {
-        out.push('…');
+/// 区域尺寸还没量过时的初始网格
+const FALLBACK_GRID: (usize, usize) = (100, 30);
+
+/// 按区域尺寸估算终端网格
+fn grid_size_for(area: (f32, f32), cm: &crate::view::CellMetrics) -> (usize, usize) {
+    (
+        ((area.0 / cm.cell_w).floor() as usize).max(2),
+        ((area.1 / cm.row_h).floor() as usize).max(1),
+    )
+}
+
+/// 光标在屏幕上的行：滚回历史时网格行号要加上显示偏移
+fn cursor_screen_row(cursor_row: i32, offset: usize, rows: usize) -> usize {
+    (cursor_row + offset as i32).clamp(0, rows.saturating_sub(1) as i32) as usize
+}
+
+/// 一个字符在终端里占几格：CJK 全角与 emoji 占 2 格
+fn char_cells(c: char) -> usize {
+    let cp = c as u32;
+    let wide = matches!(
+        cp,
+        0x1100..=0x115F
+            | 0x2E80..=0xA4CF
+            | 0xAC00..=0xD7A3
+            | 0xF900..=0xFAFF
+            | 0xFE30..=0xFE6F
+            | 0xFF00..=0xFF60
+            | 0xFFE0..=0xFFE6
+            | 0x1F300..=0x1FAFF
+            | 0x20000..=0x3FFFD
+    );
+    if wide {
+        2
+    } else {
+        1
     }
+}
+
+/// 标签标题按显示宽度截断（上限 18 格），超宽时补省略号
+fn short_title(title: &str) -> String {
+    const MAX_CELLS: usize = 18;
+    if title.chars().map(char_cells).sum::<usize>() <= MAX_CELLS {
+        return title.to_owned();
+    }
+    let mut out = String::new();
+    let mut used = 0;
+    for c in title.chars() {
+        let cells = char_cells(c);
+        if used + cells > MAX_CELLS - 1 {
+            break;
+        }
+        out.push(c);
+        used += cells;
+    }
+    out.push('…');
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grid_size_follows_the_area_and_clamps_to_a_minimum() {
+        let cm = crate::view::CellMetrics {
+            cell_w: 10.0,
+            row_h: 20.0,
+            ascent: 15.0,
+        };
+        assert_eq!(grid_size_for((800.0, 600.0), &cm), (80, 30));
+        assert_eq!(grid_size_for((805.0, 610.0), &cm), (80, 30));
+        assert_eq!(grid_size_for((5.0, 5.0), &cm), (2, 1));
+    }
+
+    #[test]
+    fn cursor_screen_row_adds_the_display_offset_and_clamps() {
+        assert_eq!(cursor_screen_row(5, 0, 22), 5);
+        assert_eq!(cursor_screen_row(5, 3, 22), 8);
+        assert_eq!(cursor_screen_row(-3, 3, 22), 0);
+        assert_eq!(cursor_screen_row(30, 0, 22), 21);
+        assert_eq!(cursor_screen_row(0, 0, 1), 0);
+    }
+
+    #[test]
+    fn short_title_truncates_by_display_width() {
+        assert_eq!(short_title("short"), "short");
+        assert_eq!(short_title(&"a".repeat(18)), "a".repeat(18));
+        assert_eq!(short_title(&"a".repeat(19)), format!("{}…", "a".repeat(17)));
+        // 16 个全角字符 = 32 格：按宽度截断，而不是按字符数
+        let out = short_title("测试终端标题测试终端标题测试终端标题");
+        assert!(out.ends_with('…'));
+        assert_eq!(out.chars().filter(|c| *c != '…').count(), 8);
+        assert_eq!(short_title("中文abc"), "中文abc");
+    }
+
+    #[test]
+    fn osc52_write_is_gated_by_the_switch_and_a_size_limit() {
+        let mut settings = Settings::default();
+        assert!(osc52_write_allowed(&settings, "hello"));
+        settings.osc52_write = false;
+        assert!(!osc52_write_allowed(&settings, "hello"));
+        settings.osc52_write = true;
+        assert!(!osc52_write_allowed(
+            &settings,
+            &"x".repeat(OSC52_MAX_BYTES + 1)
+        ));
+        assert!(osc52_write_allowed(&settings, &"x".repeat(OSC52_MAX_BYTES)));
+    }
+
+    #[test]
+    fn tab_command_summary_prefers_running_then_latest() {
+        assert_eq!(summarize_commands(&[]), (CommandStatus::Idle, None));
+        assert_eq!(
+            summarize_commands(&[
+                (CommandStatus::Working, None, 1),
+                (CommandStatus::Error, Some(2), 5),
+            ]),
+            (CommandStatus::Working, None)
+        );
+        assert_eq!(
+            summarize_commands(&[
+                (CommandStatus::Done, Some(0), 1),
+                (CommandStatus::Error, Some(2), 5),
+            ]),
+            (CommandStatus::Error, Some(2))
+        );
+        assert_eq!(
+            summarize_commands(&[
+                (CommandStatus::Error, Some(2), 5),
+                (CommandStatus::Done, Some(0), 1),
+            ]),
+            (CommandStatus::Error, Some(2))
+        );
+    }
+
+    #[test]
+    fn release_clears_drag_state_without_pointer_position() {
+        assert_eq!(
+            drag_flags_after(false, false, true, true, true),
+            (false, false)
+        );
+    }
+
+    #[test]
+    fn lost_button_state_clears_drag_state() {
+        assert_eq!(
+            drag_flags_after(false, false, false, true, true),
+            (false, false)
+        );
+    }
+
+    #[test]
+    fn drag_state_survives_while_the_button_is_held() {
+        assert_eq!(
+            drag_flags_after(false, true, false, true, false),
+            (true, false)
+        );
+        assert_eq!(
+            drag_flags_after(true, true, false, false, true),
+            (false, true)
+        );
+    }
+
+    #[test]
+    fn copy_shortcut_is_ignored_while_a_dialog_is_open() {
+        assert!(!handles_copy_shortcut(true, true, true, true));
+    }
+
+    #[test]
+    fn copy_shortcut_needs_a_key_and_the_active_or_focused_pane() {
+        assert!(!handles_copy_shortcut(false, true, true, false));
+        assert!(handles_copy_shortcut(false, true, false, true));
+        assert!(handles_copy_shortcut(false, false, true, true));
+        assert!(!handles_copy_shortcut(false, false, false, true));
+    }
 }

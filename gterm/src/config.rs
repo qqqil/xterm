@@ -5,7 +5,7 @@
 //! `~/.config/xterm/connections.json`，字段名是 camelCase（`authType` / `keyPath`）。
 //! gterm 首次启动时若无自己的配置文件，会从那里导入。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -103,6 +103,10 @@ pub struct Settings {
     pub cursor_blink: bool,
     pub notify_command: bool,
     pub notify_min_duration: usize,
+    /// 允许终端里的程序通过 OSC 52 写入剪贴板
+    pub osc52_write: bool,
+    /// 允许终端里的程序通过 OSC 52 读取剪贴板
+    pub osc52_read: bool,
 }
 
 impl Default for Settings {
@@ -118,6 +122,8 @@ impl Default for Settings {
             cursor_blink: true,
             notify_command: true,
             notify_min_duration: 3,
+            osc52_write: true,
+            osc52_read: false,
         }
     }
 }
@@ -178,7 +184,14 @@ pub fn load_connections() -> Vec<Connection> {
     if let Ok(text) = std::fs::read_to_string(&path) {
         match serde_json::from_str::<Vec<Connection>>(&text) {
             Ok(list) => return list,
-            Err(e) => eprintln!("[config] {} 解析失败: {e}", path.display()),
+            Err(e) => {
+                // 自己的文件坏了：留底，不再导入旧版，免得下次保存把原文件覆盖掉
+                eprintln!("[config] {} 解析失败: {e}", path.display());
+                if let Some(backup) = quarantine(&path) {
+                    eprintln!("[config] 原文件已改名留底: {}", backup.display());
+                }
+                return Vec::new();
+            }
         }
     }
 
@@ -204,7 +217,20 @@ pub fn save_connections(list: &[Connection]) -> Result<(), String> {
         std::fs::create_dir_all(dir).map_err(|e| format!("创建 {} 失败: {e}", dir.display()))?;
     }
     let text = serde_json::to_string_pretty(list).map_err(|e| e.to_string())?;
-    std::fs::write(&path, text).map_err(|e| format!("写入 {} 失败: {e}", path.display()))
+    write_atomic(&path, &text).map_err(|e| format!("写入 {} 失败: {e}", path.display()))
+}
+
+/// 先写临时文件再改名：中途崩溃或磁盘满不会损坏原文件
+pub(crate) fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, text)?;
+    std::fs::rename(&tmp, path)
+}
+
+/// 解析失败的文件改名留底，免得下次保存把用户原文件覆盖掉
+pub(crate) fn quarantine(path: &Path) -> Option<PathBuf> {
+    let backup = path.with_extension("json.invalid");
+    std::fs::rename(path, &backup).ok().map(|()| backup)
 }
 
 pub fn load_settings() -> Settings {
@@ -212,6 +238,9 @@ pub fn load_settings() -> Settings {
     match std::fs::read_to_string(&path) {
         Ok(text) => serde_json::from_str(&text).unwrap_or_else(|e| {
             eprintln!("[config] {} 解析失败: {e}", path.display());
+            if let Some(backup) = quarantine(&path) {
+                eprintln!("[config] 原文件已改名留底: {}", backup.display());
+            }
             Settings::default()
         }),
         Err(_) => Settings::default(),
@@ -224,7 +253,7 @@ pub fn save_settings(settings: &Settings) -> Result<(), String> {
         std::fs::create_dir_all(dir).map_err(|e| format!("创建 {} 失败: {e}", dir.display()))?;
     }
     let text = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
-    std::fs::write(&path, text).map_err(|e| format!("写入 {} 失败: {e}", path.display()))
+    write_atomic(&path, &text).map_err(|e| format!("写入 {} 失败: {e}", path.display()))
 }
 
 pub fn now_id() -> String {
@@ -256,6 +285,45 @@ mod tests {
     use super::*;
 
     #[test]
+    fn osc52_defaults_allow_write_and_deny_read() {
+        let s = Settings::default();
+        assert!(s.osc52_write);
+        assert!(!s.osc52_read);
+        let from_old: Settings = serde_json::from_str("{}").unwrap();
+        assert!(from_old.osc52_write);
+        assert!(!from_old.osc52_read);
+    }
+
+    #[test]
+    fn write_atomic_replaces_content_and_leaves_no_temp_file() {
+        let dir = std::env::temp_dir().join(format!("gterm-cfg-{}-0", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        write_atomic(&path, "first").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "first");
+        write_atomic(&path, "second").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "second");
+        let names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(names, vec![std::ffi::OsString::from("settings.json")]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quarantine_moves_a_corrupt_file_aside() {
+        let dir = std::env::temp_dir().join(format!("gterm-cfg-{}-1", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("connections.json");
+        std::fs::write(&path, "not json").unwrap();
+        let backup = quarantine(&path).expect("应改名留底");
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), "not json");
+        assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn connection_roundtrip_uses_camel_case_like_electron() {
         let raw = r#"[
             {
@@ -272,7 +340,7 @@ mod tests {
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].auth_type, "key");
         assert_eq!(list[0].port, 2222);
-        assert_eq!(list[0].expanded_key_path().is_some(), true);
+        assert!(list[0].expanded_key_path().is_some());
 
         // 写回时字段名必须还是 camelCase，才能被 Electron 版读回
         let text = serde_json::to_string(&list).unwrap();

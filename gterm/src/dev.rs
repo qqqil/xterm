@@ -109,8 +109,9 @@ impl DevHarness {
                 .map(|t| format!("{:.2}s", t.elapsed().as_secs_f64()))
                 .unwrap_or_else(|| "-".to_owned());
             eprintln!(
-                "[gterm] frames={} PTY 收到 {rx} B | flood {since_flood}",
-                self.frames
+                "[gterm] frames={} paints={} PTY 收到 {rx} B | flood {since_flood}",
+                self.frames,
+                crate::view::paint_count()
             );
         }
     }
