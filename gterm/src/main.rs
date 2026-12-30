@@ -6,6 +6,7 @@
 //!   GTERM_FLOOD=100000 gterm               开发用：向第一个会话灌入大量带色输出
 
 mod app;
+mod clipboard;
 mod cmdwatch;
 mod config;
 mod dev;

@@ -51,7 +51,7 @@ gterm 是本机原生界面，本身不联网。想在手机上操作同一批�
 
 已知限制：
 
-- **剪贴板走 X11/XWayland**：cpui 的 Linux 剪贴板实现是 X11 `CLIPBOARD`，在 KDE Wayland 下依赖 XWayland 桥接；用 `wl-copy` 直接写 Wayland 剪贴板的文本在实测中读不到，用 `xclip` 写 X11 剪贴板后可正常粘贴。从 Wayland 应用复制的内容是否已同步取决于桌面环境。
+- **剪贴板**：Wayland 会话下通过 `wl-clipboard`（`wl-paste` / `wl-copy`）读写 Wayland 剪贴板，同时仍写入 X11 `CLIPBOARD` 以兼容 XWayland 应用；未安装 `wl-clipboard` 或非 Wayland 会话时回退到 cpui 的 X11 实现。KDE Wayland 下 X11 与 Wayland 剪贴板可能互不同步（gterm 选中即复制会一直持有 X11 剪贴板，之后 Wayland 应用复制的新内容进不到 X11），因此 Wayland 会话以 Wayland 剪贴板为准。
 - **OSC 52 读取默认关闭**：终端里的程序（包括 SSH 远端）默认不能读本机剪贴板，可在设置里打开；写入默认开启，超过 1 MiB 的内容会被忽略。
 - **字体文件改动需重启**：cpui 的 `FontSet` 在启动时通过 `Options::fonts` 传入，运行中可即时改字号与主题，但替换自定义字体文件要重启 gterm。
 - **设置里的 Shell / 回滚行数**对新开终端生效（应在创建会话时确定）。
@@ -71,6 +71,7 @@ cargo build --release
 依赖：`cpui 0.4.0`（当前用本机工作区路径 `../../cpui/crates/cpui`，含 IME/canvas 最新修复；
 正式发布时可换成 crates.io 的 `cpui = "0.4"`）、`rio-vt 0.5.28`、`portable-pty 0.9`、`serde/serde_json`、
 unix 下的 `libc`（关闭分页时给进程组发信号）。
+Wayland 会话下可选依赖系统命令 `wl-clipboard`（`wl-paste` / `wl-copy`）读写 Wayland 剪贴板，缺少时回退 X11 剪贴板。
 
 ## 快捷键
 

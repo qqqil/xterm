@@ -14,7 +14,12 @@ ICON_BASE="$HOME/.local/share/icons/hicolor"
 
 echo "==> 构建 gterm (release)"
 if command -v cargo >/dev/null 2>&1; then
-  (cd "$GTERM_DIR" && cargo +stable build --release)
+  # 默认工具链可能低于 rio-vt 的 MSRV 1.96.1；rustup 可用时优先 stable
+  if cargo +stable --version >/dev/null 2>&1; then
+    (cd "$GTERM_DIR" && cargo +stable build --release)
+  else
+    (cd "$GTERM_DIR" && cargo build --release)
+  fi
 elif [ -x "$GTERM_BIN" ]; then
   echo "==> 未找到 cargo，使用已有二进制: $GTERM_BIN"
 else
