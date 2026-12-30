@@ -113,8 +113,12 @@ button {
 }
 
 .icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   width: 42px;
   height: 34px;
+  text-decoration: none;
   border: 1px solid var(--border);
   border-radius: 8px;
   background: var(--raised);

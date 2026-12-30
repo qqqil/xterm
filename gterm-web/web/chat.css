@@ -1,0 +1,282 @@
+#log {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 10px;
+  min-height: 0;
+  padding: 12px calc(12px + env(safe-area-inset-right)) 12px calc(12px + env(safe-area-inset-left));
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  /* 对话内容要能长按选中复制 */
+  -webkit-user-select: text;
+  user-select: text;
+  touch-action: pan-y;
+}
+
+.msg {
+  max-width: 88%;
+  padding: 9px 12px;
+  border-radius: 14px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.msg.user {
+  align-self: flex-end;
+  border-bottom-right-radius: 4px;
+  background: var(--accent);
+  color: #11131a;
+}
+
+.msg.agent {
+  align-self: flex-start;
+  border-bottom-left-radius: 4px;
+  background: var(--raised);
+}
+
+.msg.error {
+  align-self: stretch;
+  max-width: 100%;
+  background: #3a2326;
+  color: #ffb4b4;
+}
+
+.msg pre,
+.tool pre {
+  margin: 6px 0 0;
+  padding: 8px;
+  overflow-x: auto;
+  border-radius: 8px;
+  background: #17171b;
+  font: 13px/1.45 ui-monospace, "DejaVu Sans Mono", Menlo, Consolas, monospace;
+  white-space: pre;
+}
+
+.tool {
+  display: block;
+  max-width: 100%;
+  margin-top: 8px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: #1d1d23;
+  font-size: 13px;
+}
+
+.tool summary {
+  padding: 7px 10px;
+  overflow: hidden;
+  cursor: pointer;
+  list-style: none;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tool summary::-webkit-details-marker {
+  display: none;
+}
+
+.tool .body {
+  padding: 0 10px 10px;
+}
+
+.tool .result.is-error {
+  color: #ffb4b4;
+}
+
+.perm {
+  padding: 10px 12px;
+  border: 1px solid #ffd766;
+  border-radius: 12px;
+  background: #2b2718;
+}
+
+.perm .title {
+  font-weight: 600;
+}
+
+.perm .summary {
+  margin-top: 4px;
+  font: 13px/1.45 ui-monospace, "DejaVu Sans Mono", Menlo, Consolas, monospace;
+  overflow-wrap: anywhere;
+}
+
+.perm details {
+  margin-top: 6px;
+  font-size: 12px;
+  color: var(--dim);
+}
+
+.perm .actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.perm .actions button {
+  flex: 1;
+  height: 42px;
+  border: 0;
+  border-radius: 8px;
+  font-weight: 600;
+}
+
+.perm .allow {
+  background: #8cd87c;
+  color: #10210f;
+}
+
+.perm .deny {
+  background: #ff6b6b;
+  color: #2a0f0f;
+}
+
+.perm.resolved {
+  border-color: var(--border);
+  background: #1d1d23;
+}
+
+.perm.resolved .actions {
+  display: none;
+}
+
+.note,
+.thinking {
+  align-self: center;
+  color: var(--dim);
+  font-size: 12px;
+  text-align: center;
+}
+
+.thinking {
+  align-self: flex-start;
+  font-size: 13px;
+}
+
+.empty {
+  margin: auto;
+  color: var(--dim);
+  text-align: center;
+}
+
+.empty button {
+  margin-top: 10px;
+  height: 40px;
+  padding: 0 16px;
+  border: 0;
+  border-radius: 8px;
+  background: var(--accent);
+  color: #11131a;
+  font-weight: 600;
+}
+
+#composer {
+  display: flex;
+  flex: none;
+  align-items: flex-end;
+  gap: 8px;
+  padding: 8px calc(10px + env(safe-area-inset-right)) calc(8px + env(safe-area-inset-bottom)) calc(10px + env(safe-area-inset-left));
+  background: var(--chrome);
+  border-top: 1px solid var(--border);
+}
+
+#input {
+  flex: 1;
+  min-width: 0;
+  min-height: 40px;
+  max-height: 132px;
+  padding: 9px 12px;
+  resize: none;
+  border: 1px solid var(--border);
+  border-radius: 18px;
+  background: #17171b;
+  color: var(--fg);
+  font: inherit;
+  line-height: 1.4;
+}
+
+#send {
+  flex: none;
+  width: 40px;
+  height: 40px;
+  border: 0;
+  border-radius: 50%;
+  background: var(--accent);
+  color: #11131a;
+  font-size: 18px;
+  font-weight: 700;
+}
+
+#stop-btn {
+  background: #3a2326;
+  color: #ff6b6b;
+}
+
+/* 会话弹窗里的表单 */
+#new-session {
+  margin-bottom: 10px;
+}
+
+#new-session summary {
+  padding: 8px 0;
+  cursor: pointer;
+}
+
+#new-session label {
+  display: block;
+  margin-top: 8px;
+  color: var(--dim);
+  font-size: 12px;
+}
+
+#new-session label.check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+}
+
+#new-session input[type="text"] {
+  width: 100%;
+  margin-top: 4px;
+}
+
+#new-session input[type="checkbox"] {
+  flex: none;
+  width: 18px;
+  height: 18px;
+}
+
+#create-session {
+  width: 100%;
+  height: 40px;
+  margin-top: 12px;
+  border: 0;
+  border-radius: 8px;
+  background: var(--accent);
+  color: #11131a;
+  font-weight: 600;
+}
+
+.session-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.session-row .session-item {
+  flex: 1;
+  min-width: 0;
+}
+
+.session-row .kill {
+  flex: none;
+  height: 34px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: transparent;
+  color: var(--dim);
+  font-size: 12px;
+}

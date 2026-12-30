@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+  <meta name="theme-color" content="#232329">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="referrer" content="no-referrer">
+  <title>gterm · 代理</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" type="image/png" sizes="192x192" href="/assets/icon-192.png">
+  <link rel="apple-touch-icon" href="/assets/icon-192.png">
+  <link rel="stylesheet" href="/assets/style.css">
+  <link rel="stylesheet" href="/assets/chat.css">
+</head>
+<body>
+  <div id="app">
+    <header id="bar">
+      <button id="session-btn" type="button" aria-label="切换会话"><span id="session-name">…</span><span class="caret" aria-hidden="true">▾</span></button>
+      <span id="status" class="connecting" role="status" aria-label="连接中"></span>
+      <span class="spacer"></span>
+      <button id="stop-btn" type="button" class="icon" aria-label="打断当前回合" hidden>■</button>
+      <a id="term-link" class="icon" href="/terminal" aria-label="打开完整终端" title="完整终端">⌨</a>
+    </header>
+    <main id="log" aria-live="polite"></main>
+    <form id="composer" autocomplete="off">
+      <textarea id="input" rows="1" placeholder="给代理发消息…" enterkeyhint="send" autocapitalize="sentences" autocorrect="off" spellcheck="false"></textarea>
+      <button id="send" type="submit" aria-label="发送">↑</button>
+    </form>
+  </div>
+
+  <dialog id="sessions" aria-labelledby="sessions-title">
+    <h2 id="sessions-title">代理会话</h2>
+    <ul id="session-list"></ul>
+    <details id="new-session">
+      <summary>新建会话</summary>
+      <label>名称<input id="new-name" type="text" maxlength="32" autocapitalize="off" autocomplete="off" spellcheck="false" placeholder="main"></label>
+      <label>工作目录<input id="new-cwd" type="text" autocapitalize="off" autocomplete="off" spellcheck="false" placeholder="/home/andy/project"></label>
+      <label class="check"><input id="new-auto" type="checkbox">自动批准工具调用（不再逐个确认）</label>
+      <button id="create-session" type="button">创建</button>
+    </details>
+    <button id="sessions-close" type="button" class="ghost">关闭</button>
+  </dialog>
+
+  <div id="overlay" hidden>
+    <div class="card" role="dialog" aria-modal="true" aria-labelledby="overlay-title">
+      <h2 id="overlay-title"></h2>
+      <p id="overlay-msg"></p>
+      <div id="token-row" hidden>
+        <input id="token-input" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="访问令牌">
+      </div>
+      <button id="overlay-btn" type="button"></button>
+    </div>
+  </div>
+
+  <div id="toast" role="status" aria-live="polite" hidden></div>
+
+  <script src="/assets/chat.js"></script>
+</body>
+</html>

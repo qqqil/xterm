@@ -19,6 +19,11 @@ pub static ASSETS: &[Asset] = &[
         bytes: include_bytes!("../web/index.html"),
     },
     Asset {
+        path: "chat.html",
+        content_type: "text/html; charset=utf-8",
+        bytes: include_bytes!("../web/chat.html"),
+    },
+    Asset {
         path: "sw.js",
         content_type: "text/javascript; charset=utf-8",
         bytes: include_bytes!("../web/sw.js"),
@@ -32,6 +37,16 @@ pub static ASSETS: &[Asset] = &[
         path: "assets/style.css",
         content_type: "text/css; charset=utf-8",
         bytes: include_bytes!("../web/style.css"),
+    },
+    Asset {
+        path: "assets/chat.css",
+        content_type: "text/css; charset=utf-8",
+        bytes: include_bytes!("../web/chat.css"),
+    },
+    Asset {
+        path: "assets/chat.js",
+        content_type: "text/javascript; charset=utf-8",
+        bytes: include_bytes!("../web/chat.js"),
     },
     Asset {
         path: "assets/app.js",
@@ -69,7 +84,13 @@ pub fn find(path: &str) -> Option<&'static Asset> {
     ASSETS.iter().find(|asset| asset.path == path)
 }
 
-pub fn index() -> &'static Asset {
+/// 手机上的主界面：和终端里的 AI 代理聊天
+pub fn chat() -> &'static Asset {
+    find("chat.html").expect("chat.html 在资源表里")
+}
+
+/// 完整终端
+pub fn terminal() -> &'static Asset {
     find("index.html").expect("index.html 在资源表里")
 }
 

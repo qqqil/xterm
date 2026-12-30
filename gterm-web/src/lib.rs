@@ -4,8 +4,10 @@
 
 // unsafe 只有一处：pty.rs 里把 dup() 返回的裸 fd 接管成 OwnedFd（见 dup_file）。
 
+pub mod agent;
 pub mod assets;
 pub mod auth;
+pub mod chat;
 pub mod config;
 pub mod pty;
 pub mod server;

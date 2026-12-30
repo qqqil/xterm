@@ -8,13 +8,24 @@ use std::time::Duration;
 
 use axum_server::tls_rustls::RustlsConfig;
 use gterm_web::config::{self, Config, Parsed, TlsPaths};
-use gterm_web::{log, server};
+use gterm_web::{agent, log, server};
 
 /// 证书多久重新读一次文件：Let's Encrypt 的 IP 证书只有 6 天有效期，续期后不用重启
 const TLS_RELOAD_INTERVAL: Duration = Duration::from_secs(3600);
 
 fn main() -> ExitCode {
-    let cfg = match config::parse(std::env::args().skip(1)) {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    // 子命令 agent：跑在 tmux 面板里的代理桥，不起服务
+    if args.first().map(String::as_str) == Some("agent") {
+        return match agent::parse_args(&args[1..]) {
+            Ok(cfg) => ExitCode::from(agent::run(cfg) as u8),
+            Err(message) => {
+                eprintln!("gterm-web agent: {message}");
+                ExitCode::from(2)
+            }
+        };
+    }
+    let cfg = match config::parse(args) {
         Ok(Parsed::Help) => {
             print!("{}", config::USAGE);
             return ExitCode::SUCCESS;
@@ -59,6 +70,7 @@ async fn run(cfg: Config) -> Result<(), Box<dyn std::error::Error>> {
     let plaintext_public = cfg.insecure && !listen.ip().is_loopback();
 
     let state = server::AppState::new(cfg)?;
+    state.start_background().await;
     let make = server::router(state).into_make_service_with_connect_info::<SocketAddr>();
     let handle = axum_server::Handle::new();
     tokio::spawn(shutdown_on_signal(handle.clone()));

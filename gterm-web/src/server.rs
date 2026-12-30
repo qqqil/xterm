@@ -33,6 +33,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::assets;
 use crate::auth::{self, RateLimiter};
+use crate::chat::{self, AgentHub, CreateRequest, PhoneCommand};
 use crate::config::{Config, TlsPaths};
 use crate::pty::{self, Event, PtyHandle, PtyOutput};
 use crate::tmux;
@@ -60,6 +61,7 @@ struct Inner {
     tmux: Option<String>,
     limiter: RateLimiter,
     slots: Arc<Semaphore>,
+    hub: AgentHub,
 }
 
 impl AppState {
@@ -85,12 +87,23 @@ impl AppState {
             },
         };
         let slots = Arc::new(Semaphore::new(cfg.max_sessions));
+        let hub = AgentHub::new(cfg.tmux.clone());
         Ok(Self(Arc::new(Inner {
             cfg,
             tmux,
             limiter,
             slots,
+            hub,
         })))
+    }
+
+    /// 启动代理模式的后台监听（要在异步上下文里调用）
+    pub async fn start_background(&self) {
+        self.0.hub.start().await;
+    }
+
+    pub fn hub(&self) -> &AgentHub {
+        &self.0.hub
     }
 
     pub fn config(&self) -> &Config {
@@ -216,13 +229,23 @@ fn status(code: StatusCode, body: &'static str) -> Response {
 
 pub fn router(state: AppState) -> Router {
     Router::new()
-        .route("/", get(index))
+        .route("/", get(chat_page))
+        .route("/terminal", get(terminal_page))
         .route("/sw.js", get(service_worker))
         .route("/manifest.webmanifest", get(manifest))
         .route("/healthz", get(healthz))
         .route("/assets/{*path}", get(asset))
         .route("/api/sessions", get(api_sessions))
+        .route(
+            "/api/agent/sessions",
+            get(api_agent_sessions).post(api_agent_create),
+        )
+        .route(
+            "/api/agent/sessions/{name}",
+            axum::routing::delete(api_agent_delete),
+        )
         .route("/ws", get(ws))
+        .route("/ws/agent", get(ws_agent))
         .fallback(not_found)
         .layer(middleware::map_response(security_headers))
         .with_state(state)
@@ -243,8 +266,18 @@ async fn security_headers(mut response: Response) -> Response {
     response
 }
 
-async fn index(headers: HeaderMap) -> Response {
-    let mut response = assets::respond(assets::index(), &headers);
+/// 手机上的主界面：和终端里的 AI 代理聊天
+async fn chat_page(headers: HeaderMap) -> Response {
+    page(assets::chat(), &headers)
+}
+
+/// 完整终端
+async fn terminal_page(headers: HeaderMap) -> Response {
+    page(assets::terminal(), &headers)
+}
+
+fn page(asset: &'static assets::Asset, headers: &HeaderMap) -> Response {
+    let mut response = assets::respond(asset, headers);
     response.headers_mut().insert(
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static(CSP),
@@ -486,6 +519,165 @@ fn handle_control(text: &str, handle: &PtyHandle) {
     if (1..=MAX_COLS).contains(&cols) && (1..=MAX_ROWS).contains(&rows) {
         handle.resize(cols, rows);
     }
+}
+
+// ---------- 代理聊天 ----------
+
+fn json_error(code: StatusCode, message: &str) -> Response {
+    (code, Json(serde_json::json!({ "message": message }))).into_response()
+}
+
+fn no_store(mut response: Response) -> Response {
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+async fn api_agent_sessions(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Query(query): Query<ApiQuery>,
+) -> Response {
+    let provided = query.token.as_deref().or_else(|| bearer(&headers));
+    if let Err(response) = state.authorize(peer.ip(), &headers, provided) {
+        return response;
+    }
+    if !state.hub().enabled() {
+        return json_error(StatusCode::SERVICE_UNAVAILABLE, "代理模式没有启动");
+    }
+    no_store(Json(state.hub().list()).into_response())
+}
+
+async fn api_agent_create(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Query(query): Query<ApiQuery>,
+    Json(request): Json<CreateRequest>,
+) -> Response {
+    let provided = query.token.as_deref().or_else(|| bearer(&headers));
+    if let Err(response) = state.authorize(peer.ip(), &headers, provided) {
+        return response;
+    }
+    match state.hub().create(&request).await {
+        Ok(session) => (
+            StatusCode::CREATED,
+            Json(serde_json::json!({ "session": session })),
+        )
+            .into_response(),
+        Err(message) => json_error(StatusCode::BAD_REQUEST, &message),
+    }
+}
+
+async fn api_agent_delete(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Query(query): Query<ApiQuery>,
+    Path(name): Path<String>,
+) -> Response {
+    let provided = query.token.as_deref().or_else(|| bearer(&headers));
+    if let Err(response) = state.authorize(peer.ip(), &headers, provided) {
+        return response;
+    }
+    match state.hub().remove(&name).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(message) => json_error(StatusCode::BAD_REQUEST, &message),
+    }
+}
+
+async fn ws_agent(
+    upgrade: WebSocketUpgrade,
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Query(query): Query<WsQuery>,
+) -> Response {
+    if let Err(response) = state.authorize(peer.ip(), &headers, query.token.as_deref()) {
+        return response;
+    }
+    let Some(session) = query.session else {
+        return status(StatusCode::BAD_REQUEST, "missing session");
+    };
+    if !session.starts_with(chat::SESSION_PREFIX) || !tmux::valid_session_name(&session) {
+        return status(StatusCode::BAD_REQUEST, "bad session name");
+    }
+    let Ok(permit) = Arc::clone(&state.0.slots).try_acquire_owned() else {
+        return status(StatusCode::SERVICE_UNAVAILABLE, "too many sessions");
+    };
+
+    crate::log(format!("手机接入代理会话 {session}（{}）", peer.ip()));
+    upgrade
+        .max_frame_size(MAX_WS_MESSAGE)
+        .max_message_size(MAX_WS_MESSAGE)
+        .on_upgrade(move |socket| agent_socket(socket, state, session, permit))
+}
+
+/// 一台手机的聊天连接：先发快照，之后双向转发
+async fn agent_socket(
+    socket: WebSocket,
+    state: AppState,
+    session: String,
+    _permit: OwnedSemaphorePermit,
+) {
+    let (mut sink, mut stream) = socket.split();
+    let mut ticket = match state.hub().attach(&session) {
+        Ok(ticket) => ticket,
+        Err(message) => {
+            let error = serde_json::json!({ "type": "error", "message": message }).to_string();
+            send_within(&mut sink, Message::Text(error.into())).await;
+            let _ = tokio::time::timeout(CLOSE_TIMEOUT, sink.close()).await;
+            return;
+        }
+    };
+
+    let started = Instant::now();
+    let last_seen = Arc::new(AtomicU64::new(0));
+    let mut ping = tokio::time::interval(PING_INTERVAL);
+    ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            message = stream.next() => match message {
+                Some(Ok(Message::Text(text))) => {
+                    last_seen.store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
+                    if let Ok(command) = serde_json::from_str::<PhoneCommand>(&text) {
+                        if let Err(message) = state.hub().send(&session, command) {
+                            let notice = serde_json::json!({ "type": "notice", "message": message }).to_string();
+                            send_within(&mut sink, Message::Text(notice.into())).await;
+                        }
+                    }
+                }
+                Some(Ok(Message::Pong(_))) => {
+                    last_seen.store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
+                }
+                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                _ => {}
+            },
+            event = ticket.events.recv() => match event {
+                Some(event) => {
+                    let sent = tokio::time::timeout(PEER_TIMEOUT, sink.send(Message::Text(event.into()))).await;
+                    if !matches!(sent, Ok(Ok(()))) {
+                        break;
+                    }
+                }
+                None => break,
+            },
+            _ = ping.tick() => {
+                let idle = started.elapsed().as_millis().saturating_sub(last_seen.load(Ordering::Relaxed) as u128);
+                if idle > PEER_TIMEOUT.as_millis() {
+                    break;
+                }
+                let sent = tokio::time::timeout(PEER_TIMEOUT, sink.send(Message::Ping(Bytes::new()))).await;
+                if !matches!(sent, Ok(Ok(()))) {
+                    break;
+                }
+            }
+        }
+    }
+    let _ = tokio::time::timeout(CLOSE_TIMEOUT, sink.close()).await;
+    crate::log(format!("手机离开代理会话 {session}"));
 }
 
 #[cfg(test)]

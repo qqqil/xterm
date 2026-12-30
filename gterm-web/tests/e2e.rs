@@ -661,19 +661,32 @@ async fn session_limit_is_enforced_and_released() {
 async fn page_and_assets_are_served() {
     let (addr, server) = start(shell_state()).await;
 
-    let index = get(addr, "/").await;
+    let chat = get(addr, "/").await;
+    assert_eq!(chat.status, 200);
+    assert_eq!(
+        chat.header("content-type"),
+        Some("text/html; charset=utf-8")
+    );
+    assert!(chat.text().contains("<title>gterm · 代理</title>"));
+    assert!(chat.text().contains("/assets/chat.js"));
+
+    let index = get(addr, "/terminal").await;
     assert_eq!(index.status, 200);
     assert_eq!(
         index.header("content-type"),
         Some("text/html; charset=utf-8")
     );
     assert!(index.text().contains("<title>gterm</title>"));
-    assert!(index.header("content-security-policy").is_some());
-    assert_eq!(index.header("x-content-type-options"), Some("nosniff"));
-    assert_eq!(index.header("referrer-policy"), Some("no-referrer"));
-    assert_eq!(index.header("x-frame-options"), Some("DENY"));
+    for page in [&chat, &index] {
+        assert!(page.header("content-security-policy").is_some());
+        assert_eq!(page.header("x-content-type-options"), Some("nosniff"));
+        assert_eq!(page.header("referrer-policy"), Some("no-referrer"));
+        assert_eq!(page.header("x-frame-options"), Some("DENY"));
+    }
 
     for (path, content_type, min_size) in [
+        ("/assets/chat.js", "text/javascript; charset=utf-8", 10_000),
+        ("/assets/chat.css", "text/css; charset=utf-8", 2_000),
         ("/assets/app.js", "text/javascript; charset=utf-8", 5_000),
         ("/assets/style.css", "text/css; charset=utf-8", 2_000),
         (

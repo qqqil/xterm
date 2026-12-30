@@ -3,8 +3,11 @@
 const CACHE = 'gterm-web-v1';
 const PRECACHE = [
   '/',
+  '/terminal',
   '/manifest.webmanifest',
   '/assets/style.css',
+  '/assets/chat.css',
+  '/assets/chat.js',
   '/assets/app.js',
   '/assets/vendor/xterm.js',
   '/assets/vendor/xterm.css',
@@ -34,7 +37,7 @@ self.addEventListener('activate', (event) => {
 self.addEventListener('fetch', (event) => {
   const url = new URL(event.request.url);
   if (event.request.method !== 'GET' || url.origin !== self.location.origin) return;
-  if (url.pathname !== '/' && url.pathname !== '/manifest.webmanifest' && !url.pathname.startsWith('/assets/')) return;
+  if (url.pathname !== '/' && url.pathname !== '/terminal' && url.pathname !== '/manifest.webmanifest' && !url.pathname.startsWith('/assets/')) return;
 
   event.respondWith(
     caches.open(CACHE).then(async (cache) => {
