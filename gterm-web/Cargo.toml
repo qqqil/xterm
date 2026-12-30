@@ -10,6 +10,7 @@ axum = { version = "0.8", features = ["ws"] }
 axum-server = { version = "0.9", default-features = false, features = ["tls-rustls-no-provider"] }
 futures-util = "0.3"
 getrandom = "0.4"
+nix = { version = "0.28", features = ["fs", "poll", "signal"] }
 portable-pty = "0.9"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 serde = { version = "1", features = ["derive"] }

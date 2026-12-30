@@ -2,7 +2,7 @@
 //!
 //! 可执行入口在 `main.rs`；集成测试（`tests/`）通过这里暴露的模块起一个真实服务。
 
-#![forbid(unsafe_code)]
+// unsafe 只有一处：pty.rs 里把 dup() 返回的裸 fd 接管成 OwnedFd（见 dup_file）。
 
 pub mod assets;
 pub mod auth;

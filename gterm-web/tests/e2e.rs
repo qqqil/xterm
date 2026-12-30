@@ -31,6 +31,7 @@ fn config(tmux: Option<&str>, shell: Option<&str>) -> Config {
         shell: shell.map(str::to_owned),
         max_sessions: 4,
         insecure: false,
+        trust_proxy: false,
     }
 }
 
@@ -225,7 +226,6 @@ impl FakeTmux {
              \x20 -V) echo 'tmux 3.5-fake'; exit 0 ;;\n\
              \x20 list-sessions) printf 'main\\t2\\t1\\nwork\\t1\\t0\\n'; exit 0 ;;\n\
              esac\n\
-             shift\n\
              echo \"fake-tmux: $*\"\n\
              exec /bin/sh\n",
         )
@@ -391,6 +391,60 @@ async fn closing_the_socket_ends_the_child() {
     server.abort();
 }
 
+/// 回归：会话停在不产生输出的程序上（raw 模式、不回显的 cat）时断开连接，
+/// 子进程必须被回收，而且它的 stdin 里不能被注入任何字节。
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn closing_the_socket_against_a_silent_raw_program() {
+    let (addr, server) = start(shell_state()).await;
+    let mut ws = connect(addr, &format!("token={TOKEN}")).await.unwrap();
+    next_json(&mut ws).await;
+
+    let dir = std::env::temp_dir().join(format!("gterm-web-e2e-{}-raw", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let pid_file = dir.join("pid");
+    let log = dir.join("stdin.log");
+    send(
+        &mut ws,
+        &format!(
+            "stty raw -echo; echo $$ > {}; echo ready:$((6*7)); exec cat > {}\n",
+            pid_file.display(),
+            log.display()
+        ),
+    )
+    .await;
+    read_until(&mut ws, "ready:42").await;
+    let pid: u32 = std::fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(std::path::Path::new(&format!("/proc/{pid}")).exists());
+
+    drop(ws);
+
+    let gone = tokio::time::timeout(Duration::from_secs(5), async {
+        while std::path::Path::new(&format!("/proc/{pid}")).exists() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    assert!(
+        gone.is_ok(),
+        "断开后，raw 模式里静默的进程 {pid} 应当退出并被回收"
+    );
+    // cat 收到的 stdin 只有我们主动写的（这里什么都没写）：断开时不能注入回车和 Ctrl-D
+    assert_eq!(
+        std::fs::read(&log).unwrap_or_default(),
+        b"",
+        "断开时不能往会话里注入字节"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+
+    server.abort();
+}
+
 // ---------- tmux ----------
 
 #[tokio::test]
@@ -406,7 +460,10 @@ async fn tmux_attach_arguments() {
     assert_eq!(hello["shared"], true);
 
     let seen = read_until(&mut ws, "new-session -A -s work").await;
-    assert!(seen.contains("fake-tmux: new-session -A -s work"), "{seen}");
+    assert!(
+        seen.contains("fake-tmux: -u new-session -A -s work"),
+        "{seen}"
+    );
 
     server.abort();
 }
@@ -422,6 +479,7 @@ async fn session_list_is_served_as_json() {
     let listed = get(addr, &format!("/api/sessions?token={TOKEN}")).await;
     assert_eq!(listed.status, 200);
     assert_eq!(listed.header("content-type"), Some("application/json"));
+    assert_eq!(listed.header("cache-control"), Some("no-store"));
     let sessions: serde_json::Value = serde_json::from_slice(&listed.body).unwrap();
     assert_eq!(
         sessions,
@@ -443,6 +501,50 @@ async fn session_list_is_served_as_json() {
 }
 
 // ---------- 鉴权 ----------
+
+/// 开了 --trust-proxy：限流按 X-Forwarded-For 里最右边那个地址算（它由 nginx 写入）
+#[tokio::test]
+async fn rate_limit_follows_the_forwarded_address_when_trusted() {
+    let mut cfg = config(None, Some("/bin/sh"));
+    cfg.trust_proxy = true;
+    let limiter = RateLimiter::new(2, Duration::from_secs(60));
+    let (addr, server) = start(AppState::with_limiter(cfg, limiter).unwrap()).await;
+
+    let attempt = |xff: &str| {
+        let request = format!(
+            "GET /api/sessions?token=wrong HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: {xff}\r\nConnection: close\r\n\r\n"
+        );
+        async move { http(addr, &request).await.status }
+    };
+    // 左边的地址是客户端自己填的，不被信任；同一个真实来源（最右边）连续失败后被拒
+    assert_eq!(attempt("203.0.113.1, 198.51.100.7").await, 401);
+    assert_eq!(attempt("203.0.113.2, 198.51.100.7").await, 401);
+    assert_eq!(attempt("203.0.113.3, 198.51.100.7").await, 429);
+    // 换一个真实来源不受影响
+    assert_eq!(attempt("203.0.113.1, 198.51.100.8").await, 401);
+    // 不带 X-Forwarded-For 时按对端地址（本机回环）算
+    assert_eq!(get(addr, "/api/sessions?token=wrong").await.status, 401);
+
+    server.abort();
+}
+
+/// 没开 --trust-proxy：X-Forwarded-For 一律不信，全部按对端地址算
+#[tokio::test]
+async fn forwarded_address_is_ignored_by_default() {
+    let limiter = RateLimiter::new(2, Duration::from_secs(60));
+    let cfg = config(None, Some("/bin/sh"));
+    let (addr, server) = start(AppState::with_limiter(cfg, limiter).unwrap()).await;
+
+    for xff in ["203.0.113.1", "203.0.113.2", "203.0.113.3"] {
+        let request = format!(
+            "GET /api/sessions?token=wrong HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: {xff}\r\nConnection: close\r\n\r\n"
+        );
+        let expected = if xff == "203.0.113.3" { 429 } else { 401 };
+        assert_eq!(http(addr, &request).await.status, expected, "{xff}");
+    }
+
+    server.abort();
+}
 
 #[tokio::test]
 async fn websocket_requires_the_token() {
@@ -507,7 +609,7 @@ async fn invalid_session_names_are_rejected() {
         let query = format!("token={TOKEN}&session={session}");
         let status = http_status(connect(addr, &query).await.unwrap_err());
         assert!(
-            status == 400 || status == 404,
+            status == 400,
             "会话名 {session:?} 应当被拒绝，实际 {status}"
         );
     }

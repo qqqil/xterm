@@ -50,6 +50,9 @@ button {
 
 /* ---------- 顶栏 ---------- */
 #bar {
+  position: relative;
+  /* 高于覆盖层：断线重连、令牌输入这些提示出现时，仍然能点会话菜单 */
+  z-index: 31;
   display: flex;
   flex: none;
   align-items: center;
@@ -123,7 +126,7 @@ button {
   flex: 1 1 auto;
   min-height: 0;
   overflow: hidden;
-  /* 终端里的滑动交给 xterm.js 自己处理，页面本身不跟着滚、不缩放 */
+  /* 终端里的滑动由 app.js 合成为滚轮事件，页面本身不跟着滚、不缩放 */
   touch-action: none;
 }
 

@@ -45,6 +45,8 @@ const MAX_ROWS: u16 = 200;
 const PING_INTERVAL: Duration = Duration::from_secs(30);
 const PEER_TIMEOUT: Duration = Duration::from_secs(90);
 const LIST_TIMEOUT: Duration = Duration::from_secs(3);
+/// 关闭阶段的发送（退出通知、关闭帧）最多等这么久：对端不读时发送缓冲会写满，不能无限等
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
                    img-src 'self' data:; connect-src 'self' ws: wss:; \
                    frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
@@ -107,21 +109,39 @@ impl AppState {
         self.0.tmux.as_deref()
     }
 
-    /// 令牌正确放行；否则返回 401（失败累计到上限后是 429）
-    fn authorize(&self, ip: IpAddr, provided: Option<&str>) -> Result<(), Response> {
-        if self.0.limiter.blocked(ip) {
+    /// 令牌正确放行；否则返回 401。这个来源失败累计到上限后一律 429。
+    fn authorize(
+        &self,
+        peer: IpAddr,
+        headers: &HeaderMap,
+        provided: Option<&str>,
+    ) -> Result<(), Response> {
+        let ok = provided.is_some_and(|token| auth::ct_eq(token, &self.0.cfg.token));
+        if !self.0.limiter.authorize(self.client_ip(peer, headers), ok) {
             return Err(status(
                 StatusCode::TOO_MANY_REQUESTS,
                 "too many failed attempts",
             ));
         }
-        if provided.is_some_and(|token| auth::ct_eq(token, &self.0.cfg.token)) {
-            self.0.limiter.forget(ip);
+        if ok {
             Ok(())
         } else {
-            self.0.limiter.record_failure(ip);
             Err(status(StatusCode::UNAUTHORIZED, "invalid token"))
         }
+    }
+
+    /// 限流按谁的地址算：开了 --trust-proxy 且对端是本机回环地址时，取 X-Forwarded-For
+    /// 里最右边那个地址——它由可信的反向代理写入，左边的是客户端自己填的，不可信。
+    fn client_ip(&self, peer: IpAddr, headers: &HeaderMap) -> IpAddr {
+        if !self.0.cfg.trust_proxy || !peer.is_loopback() {
+            return peer;
+        }
+        headers
+            .get("x-forwarded-for")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.rsplit(',').next())
+            .and_then(|value| value.trim().parse::<IpAddr>().ok())
+            .unwrap_or(peer)
     }
 
     /// 这个连接要跑的进程：tmux 客户端，或（没有 tmux 时）一个登录 shell
@@ -270,14 +290,18 @@ async fn api_sessions(
     Query(query): Query<ApiQuery>,
 ) -> Response {
     let provided = query.token.as_deref().or_else(|| bearer(&headers));
-    if let Err(response) = state.authorize(peer.ip(), provided) {
+    if let Err(response) = state.authorize(peer.ip(), &headers, provided) {
         return response;
     }
     let sessions = match state.tmux() {
         Some(tmux) => list_sessions(tmux).await,
         None => Vec::new(),
     };
-    Json(sessions).into_response()
+    let mut response = Json(sessions).into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
 }
 
 fn bearer(headers: &HeaderMap) -> Option<&str> {
@@ -310,9 +334,10 @@ async fn ws(
     upgrade: WebSocketUpgrade,
     State(state): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Query(query): Query<WsQuery>,
 ) -> Response {
-    if let Err(response) = state.authorize(peer.ip(), query.token.as_deref()) {
+    if let Err(response) = state.authorize(peer.ip(), &headers, query.token.as_deref()) {
         return response;
     }
     let session = query.session.unwrap_or_else(|| state.0.cfg.session.clone());
@@ -338,13 +363,13 @@ async fn bridge(
 ) {
     let (mut sink, stream) = socket.split();
 
-    let (handle, output) = match pty::spawn(state.command(&session), 80, 24) {
-        Ok(pair) => pair,
+    let (handle, output, guard) = match pty::spawn(state.command(&session), 80, 24) {
+        Ok(parts) => parts,
         Err(message) => {
             crate::log(format!("会话 {session} 启动失败: {message}"));
             let error = serde_json::json!({ "type": "error", "message": message }).to_string();
-            let _ = sink.send(Message::Text(error.into())).await;
-            let _ = sink.close().await;
+            send_within(&mut sink, Message::Text(error.into())).await;
+            let _ = tokio::time::timeout(CLOSE_TIMEOUT, sink.close()).await;
             return;
         }
     };
@@ -356,7 +381,7 @@ async fn bridge(
         "version": env!("CARGO_PKG_VERSION"),
     })
     .to_string();
-    if sink.send(Message::Text(hello.into())).await.is_err() {
+    if !send_within(&mut sink, Message::Text(hello.into())).await {
         return;
     }
 
@@ -369,6 +394,19 @@ async fn bridge(
         _ = output_loop(sink, output, last_seen, started) => {}
     }
     crate::log(format!("离开会话 {session}"));
+
+    // 收尾：结束并回收子进程、叫醒读线程和写线程。做完再归还连接名额，
+    // 否则名额已经放了、进程还挂着。guard 移进阻塞线程；任务没排上时它被直接放掉，
+    // Drop 里也会同步收尾。
+    let _ = tokio::task::spawn_blocking(move || guard.shutdown()).await;
+}
+
+/// 发送并等对端收下；对端不读、发送缓冲写满时不无限等
+async fn send_within(sink: &mut SplitSink<WebSocket, Message>, message: Message) -> bool {
+    matches!(
+        tokio::time::timeout(CLOSE_TIMEOUT, sink.send(message)).await,
+        Ok(Ok(()))
+    )
 }
 
 async fn input_loop(
@@ -415,7 +453,7 @@ async fn output_loop(
                 }
                 Some(Event::Exit(code)) => {
                     let exit = serde_json::json!({ "type": "exit", "code": code }).to_string();
-                    let _ = sink.send(Message::Text(exit.into())).await;
+                    send_within(&mut sink, Message::Text(exit.into())).await;
                     break;
                 }
                 None => break,
@@ -432,7 +470,7 @@ async fn output_loop(
             }
         }
     }
-    let _ = sink.close().await;
+    let _ = tokio::time::timeout(CLOSE_TIMEOUT, sink.close()).await;
 }
 
 #[derive(Debug, Deserialize)]
@@ -489,6 +527,7 @@ mod tests {
             shell: Some("/bin/sh".to_owned()),
             max_sessions: 1,
             insecure: false,
+            trust_proxy: false,
         };
         let state = AppState::new(cfg).unwrap();
         let mut command = state.command("main");

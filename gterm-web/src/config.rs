@@ -1,5 +1,6 @@
 //! 命令行与环境变量 → 运行配置。
 
+use std::fmt;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
@@ -28,6 +29,7 @@ gterm-web —— 把服务器上的 tmux 会话交给浏览器（手机 / 平板
       --shell <路径>         不使用 tmux 时的 shell（默认取 $SHELL）
       --max-sessions <数量>  同时允许的终端连接数（默认 8）
       --insecure             允许在非回环地址上以明文 HTTP 监听（不推荐）
+      --trust-proxy         信任本机回环地址发来的 X-Forwarded-For（放在 nginx 等反向代理后面时用）
   -h, --help                 显示本帮助
   -V, --version              显示版本
 
@@ -41,7 +43,7 @@ pub struct TlsPaths {
     pub key: PathBuf,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Config {
     pub listen: SocketAddr,
     pub token: String,
@@ -56,6 +58,27 @@ pub struct Config {
     pub shell: Option<String>,
     pub max_sessions: usize,
     pub insecure: bool,
+    /// 信任来自本机回环地址的 X-Forwarded-For（放在 nginx 等反向代理后面时打开）
+    pub trust_proxy: bool,
+}
+
+impl fmt::Debug for Config {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // 令牌不能进日志：手写 Debug，把它脱敏
+        f.debug_struct("Config")
+            .field("listen", &self.listen)
+            .field("token", &"<redacted>")
+            .field("token_generated", &self.token_generated)
+            .field("session", &self.session)
+            .field("tls", &self.tls)
+            .field("tmux", &self.tmux)
+            .field("tmux_explicit", &self.tmux_explicit)
+            .field("shell", &self.shell)
+            .field("max_sessions", &self.max_sessions)
+            .field("insecure", &self.insecure)
+            .field("trust_proxy", &self.trust_proxy)
+            .finish()
+    }
 }
 
 #[derive(Debug)]
@@ -77,6 +100,7 @@ struct Options {
     shell: Option<String>,
     max_sessions: Option<String>,
     insecure: bool,
+    trust_proxy: bool,
 }
 
 pub fn parse<I>(args: I) -> Result<Parsed, String>
@@ -114,6 +138,7 @@ where
             "--shell" => opts.shell = Some(value("--shell")?),
             "--max-sessions" => opts.max_sessions = Some(value("--max-sessions")?),
             "--insecure" => opts.insecure = true,
+            "--trust-proxy" => opts.trust_proxy = true,
             other => return Err(format!("未知选项 {other}")),
         }
     }
@@ -206,6 +231,7 @@ impl Options {
             shell: self.shell,
             max_sessions,
             insecure: self.insecure,
+            trust_proxy: self.trust_proxy,
         })
     }
 }
@@ -382,6 +408,26 @@ mod tests {
             parse(["--version".to_owned()]),
             Ok(Parsed::Version)
         ));
+    }
+
+    #[test]
+    fn trust_proxy_is_opt_in() {
+        assert!(!build(&["--token", TOKEN]).unwrap().trust_proxy);
+        assert!(
+            build(&["--token", TOKEN, "--trust-proxy"])
+                .unwrap()
+                .trust_proxy
+        );
+    }
+
+    #[test]
+    fn token_never_shows_up_in_debug_output() {
+        let cfg = build(&["--token", TOKEN]).unwrap();
+        let shown = format!("{cfg:?}");
+        assert!(!shown.contains(TOKEN), "{shown}");
+        assert!(shown.contains("redacted"), "{shown}");
+        let parsed = parse(["--token".to_owned(), TOKEN.to_owned()]).unwrap();
+        assert!(!format!("{parsed:?}").contains(TOKEN));
     }
 
     #[test]

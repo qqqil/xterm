@@ -4,7 +4,8 @@
   const TOKEN_KEY = 'gterm-web.token';
   const SESSION_KEY = 'gterm-web.session';
   const FONT_KEY = 'gterm-web.fontSize';
-  const SESSION_RE = /^[A-Za-z0-9_-]{1,32}$/;
+  // 与服务端 tmux::valid_session_name 一致：不能以 - 开头
+  const SESSION_RE = /^[A-Za-z0-9_][A-Za-z0-9_-]{0,31}$/;
   const FONT = 'ui-monospace, "SF Mono", Menlo, Consolas, "DejaVu Sans Mono", "Noto Sans Mono CJK SC", "Noto Sans SC", "Source Han Sans SC", monospace';
   // 与桌面 gterm 的 gterm-dark 主题一致
   const THEME = {
@@ -40,6 +41,14 @@
     history.replaceState(null, '', location.pathname + (rest ? '?' + rest : ''));
   }
   let session = params.get('session') || store.get(SESSION_KEY) || '';
+  // 会话名先在本地按服务端的规则校验：不合法就当没给。
+  // 否则握手会被拒（400），客户端分不清是网络问题还是参数问题，只能一直重连。
+  if (session && !SESSION_RE.test(session)) {
+    session = '';
+    params.delete('session');
+    const left = params.toString();
+    history.replaceState(null, '', location.pathname + (left ? '?' + left : ''));
+  }
 
   // ---------- 覆盖层 / 状态 / 提示 ----------
   let overlayKind = '';
@@ -144,7 +153,7 @@
 
   async function verify() {
     try {
-      const response = await fetch('/api/sessions?token=' + encodeURIComponent(token), { cache: 'no-store' });
+      const response = await fetch('/api/sessions', { cache: 'no-store', headers: { Authorization: 'Bearer ' + token } });
       if (response.status === 401) return 'auth';
       if (response.status === 429) return 'blocked';
       return 'ok';
@@ -204,7 +213,7 @@
   function onControl(message) {
     switch (message.type) {
       case 'hello':
-        if (message.session && message.session !== session) {
+        if (message.session) {
           session = message.session;
           store.set(SESSION_KEY, session);
         }
@@ -308,7 +317,14 @@
       case '^': return '\x1e';
       case '_': case '/': return '\x1f';
       case '?': return '\x7f';
-      default: return ch >= '2' && ch <= '8' ? String.fromCharCode(ch.charCodeAt(0) - 0x30) : null;
+      case '2': return '\x00';
+      case '3': return '\x1b';
+      case '4': return '\x1c';
+      case '5': return '\x1d';
+      case '6': return '\x1e';
+      case '7': return '\x1f';
+      case '8': return '\x7f';
+      default: return null;
     }
   }
 
@@ -352,14 +368,11 @@
   });
 
   // ---------- 触摸滑动 → 滚轮 ----------
-  // 终端开着鼠标上报（tmux 里 mouse on）时，xterm.js 自己不会把手指上下滑动转成滚轮，
-  // 手机上就滑不动历史。这里补上：在手指位置合成滚轮事件，编码仍交给 xterm.js。
+  // xterm.js 自己不处理触摸滑动。这里在手指位置合成滚轮事件，交给 xterm.js：
+  // 没开鼠标上报时它滚自己的回滚缓冲；开了就按当前编码发给程序
+  // （tmux 里 mouse on 时就是滚历史）。
   const SWIPE_STEP = 24;
   let swipe = null;
-
-  function mouseTrackingOn() {
-    try { return term.modes.mouseTrackingMode !== 'none'; } catch (_) { return false; }
-  }
 
   function wheelTarget(x, y) {
     const hit = document.elementFromPoint(x, y);
@@ -374,7 +387,7 @@
   }
 
   function onTouchMove(event) {
-    if (!swipe || !mouseTrackingOn()) return;
+    if (!swipe) return;
     let touch = null;
     for (const candidate of event.touches) {
       if (candidate.identifier === swipe.id) {
@@ -483,7 +496,7 @@
     list.textContent = '';
     let items = [];
     try {
-      const response = await fetch('/api/sessions?token=' + encodeURIComponent(token), { cache: 'no-store' });
+      const response = await fetch('/api/sessions', { cache: 'no-store', headers: { Authorization: 'Bearer ' + token } });
       if (response.ok) items = await response.json();
     } catch (_) { /* 列表拿不到就当是空的 */ }
 
@@ -518,7 +531,7 @@
 
   function switchSession(name) {
     session = name;
-    store.set(SESSION_KEY, name);
+    // 不在这里落盘：等服务端确认（hello）后再存，免得存下一个被拒绝的名字
     $('session-name').textContent = name;
     const query = new URLSearchParams(location.search);
     query.set('session', name);
