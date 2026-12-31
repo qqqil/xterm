@@ -12,6 +12,7 @@ mod config;
 mod dev;
 mod input;
 mod layout;
+mod links;
 mod session;
 mod theme;
 mod view;

@@ -579,6 +579,16 @@ impl Session {
         self.with_term(|term| term.selection_to_string())
     }
 
+    /// 可见行 `row` 第 `col` 列上的 URL 或路径（Ctrl+点击打开）
+    pub fn link_target_at(&self, col: usize, row: usize) -> Option<crate::links::Target> {
+        self.with_term(|term| {
+            let visible = term.visible_rows();
+            let line = visible.get(row)?;
+            let chars: Vec<char> = line.inner.iter().map(|square| square.c()).collect();
+            crate::links::find_target(&chars, col, term.current_directory.as_deref())
+        })
+    }
+
     /// 标签标题：重命名 > 当前目录名 > 程序设置的标题 > 连接名
     pub fn title(&self) -> String {
         if let Some(title) = self.custom_title.as_ref().filter(|t| !t.trim().is_empty()) {

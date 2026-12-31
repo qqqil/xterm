@@ -1822,7 +1822,16 @@ fn render_pane(ui: &mut Ui<'_>, session_id: u64, ctx: &mut PaneCtx<'_>) {
     }
 
     // ---- 鼠标 ----
-    let (pointer, primary_pressed, primary_released, primary_down, shift, wheel, scroll_clip) = {
+    let (
+        pointer,
+        primary_pressed,
+        primary_released,
+        primary_down,
+        shift,
+        command,
+        wheel,
+        scroll_clip,
+    ) = {
         let inp = ui.input();
         (
             inp.pointer,
@@ -1830,6 +1839,7 @@ fn render_pane(ui: &mut Ui<'_>, session_id: u64, ctx: &mut PaneCtx<'_>) {
             inp.released,
             inp.down,
             inp.shift,
+            inp.command,
             inp.scroll,
             (inp.scroll.is_finite() && inp.scroll.abs() > 0.5),
         )
@@ -1849,11 +1859,30 @@ fn render_pane(ui: &mut Ui<'_>, session_id: u64, ctx: &mut PaneCtx<'_>) {
     if inside && local_select {
         ui.set_cursor(CursorIcon::Text);
     }
+    // Ctrl+悬停时高亮链接/路径，Ctrl+点击打开
+    let link_target = if inside && command && local_select {
+        pointer.and_then(|pos| {
+            let (col, row) = crate::view::cell_at(rect, &cm, pos, cols, rows);
+            session.link_target_at(col, row)
+        })
+    } else {
+        None
+    };
+    if link_target.is_some() && !session.view.scrollbar_drag {
+        ui.set_cursor(CursorIcon::Pointer);
+    }
 
     if let Some(pos) = pointer {
         let (col, row) = crate::view::cell_at(rect, &cm, pos, cols, rows);
         let active_ptr = inside || session.view.selecting || session.view.scrollbar_drag;
-        if active_ptr {
+        let mut opened_link = false;
+        if command && primary_pressed && inside && area.hovered() {
+            if let Some(target) = link_target.as_ref() {
+                crate::links::open(target);
+                opened_link = true;
+            }
+        }
+        if active_ptr && !opened_link {
             let (point, side) =
                 crate::view::selection_point(rect, &cm, pos, snap.offset, cols, rows);
             if !local_select {
