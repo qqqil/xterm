@@ -1,4 +1,4 @@
-//! 终端里可点击的 URL 与路径：Ctrl+点击用浏览器 / 文件管理器打开。
+//! 终端里可点击的 URL 与路径：点击用浏览器 / 文件管理器打开。
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};

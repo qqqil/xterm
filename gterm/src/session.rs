@@ -579,12 +579,12 @@ impl Session {
         self.with_term(|term| term.selection_to_string())
     }
 
-    /// 可见行 `row` 第 `col` 列上的 URL 或路径（Ctrl+点击打开）
+    /// 可见行 `row` 第 `col` 列上的 URL 或路径（点击打开）
     pub fn link_target_at(&self, col: usize, row: usize) -> Option<crate::links::Target> {
         self.with_term(|term| {
-            let visible = term.visible_rows();
-            let line = visible.get(row)?;
-            let chars: Vec<char> = line.inner.iter().map(|square| square.c()).collect();
+            let line = rio_vt::crosswords::pos::Line(row as i32 - term.display_offset() as i32);
+            let cells = &term.grid[line];
+            let chars: Vec<char> = cells.inner.iter().map(|square| square.c()).collect();
             crate::links::find_target(&chars, col, term.current_directory.as_deref())
         })
     }
