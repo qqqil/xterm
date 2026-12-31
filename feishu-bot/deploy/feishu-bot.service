@@ -1,0 +1,16 @@
+[Unit]
+Description=Feishu bot bridging to desktop agent CLIs (via reverse SSH tunnel)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/feishu-bot
+Environment=FEISHU_BOT_CONFIG=/etc/feishu-bot/config.json
+Environment=FEISHU_BOT_STATE=/var/lib/feishu-bot/state.json
+ExecStart=/opt/feishu-bot/venv/bin/python /opt/feishu-bot/bot.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

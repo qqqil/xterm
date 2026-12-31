@@ -1,0 +1,19 @@
+{
+  "feishu": {
+    "app_id": "cli_xxxxxxxxxxxxxxxx",
+    "app_secret": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+  },
+  "allowed_open_ids": [],
+  "desktop": {
+    "host": "127.0.0.1",
+    "port": 7000,
+    "user": "andy",
+    "key": "/root/.ssh/feishu_agent"
+  },
+  "poll_interval": 0.5,
+  "idle_seconds": 3.0,
+  "slow_notice_seconds": 15,
+  "hard_timeout_seconds": 1800,
+  "max_reply_chars": 3000,
+  "timeout": 20
+}
